@@ -1,0 +1,294 @@
+# PyMinion Architecture
+
+Companion to `pyminion-explanation.md`. This captures the design decisions made so far.
+
+## Decisions
+
+| Topic         | Decision                                                                    |
+| ------------- | --------------------------------------------------------------------------- |
+| Platforms     | macOS, Windows, Linux                                                       |
+| Run mode      | `uv run pyminion` (no packaging, no license yet)                            |
+| Game install  | `live` only (PTS later, maybe)                                              |
+| Python        | 3.13, uv + `pyproject.toml`, ruff, pytest                                   |
+| GUI           | PySide6 (Qt 6, LGPL)                                                        |
+| HTTP          | httpx (sync client, run on Qt worker threads)                               |
+| Storage       | stdlib `sqlite3`; app dirs via `platformdirs`                               |
+| XML           | `defusedxml` for the RSS feed                                               |
+| Data source   | ESOUI/MMOUI v3 API (unofficial, used by Minion) + user's favorites RSS feed |
+| Minion import | Skipped. Initial state comes from scanning the AddOns folder                |
+
+## External data sources
+
+### ESOUI API (`https://api.mmoui.com/v3/game/ESO/`)
+
+No auth. Discovered from `https://api.mmoui.com/v3/globalconfig.json` -> `gameconfig.json` -> `APIFeeds`.
+
+| Endpoint                                 | Use                                                                                                                                                                                                           |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `filelist.json` (~2.6 MB, ~3.3k entries) | Catalog: `UID`, `UIName`, `UIAuthorName`, `UIVersion`, `UIDate` (ms epoch), `UICATID`, `UIFileInfoURL`, `UIDir` (top-level folders the zip installs), `UIDownloadTotal`, `UIFavoriteTotal`, `UICompatibility` |
+| `filedetails/{uid}.json`                 | `UIDownload` (direct zip URL), `UIFileName`, `UIMD5`, `UIChangeLog`, `UIDescription` (BBCode)                                                                                                                 |
+| `gameconfig.json`                        | Default AddOns path per OS, current game version, library category IDs (`AddOnLibraries`: `["53"]`)                                                                                                           |
+| `categorylist.json`                      | Category names (for display / search filters)                                                                                                                                                                 |
+
+Notes:
+
+- **No archived versions** are exposed. Undo is possible only for versions PyMinion has kept locally.
+- The update check is a single `filelist.json` fetch, compared against local state. Use conditional requests (`ETag`/`If-Modified-Since`) if the server supports them, and cache the last copy.
+- The API is unofficial. Isolate it behind one module (`api/esoui.py`) and validate every field.
+
+### Favorites RSS feed
+
+Only used to **import favorites** as tracked add-ons. Each item links to an add-on page (`https://www.esoui.com/downloads/info{UID}-{slug}.html`). We take the UID from the link and ignore everything else in the item. Favoriting or unfavoriting in PyMinion is local only.
+
+### Tamriel Trade Centre
+
+If `TamrielTradeCentre` is installed: at startup, at most once per 24h, download the price table zip and extract it into `AddOns/TamrielTradeCentre/` (it contains `PriceTable*.lua` files). **TODO: confirm the exact URL and zip layout** (believed to be `https://{us|eu}.tamrieltradecentre.com/download/PriceTable`). Region (NA/EU) is a setting.
+
+## Local data
+
+`platformdirs.user_data_dir("PyMinion")`:
+
+```text
+pyminion.db          # SQLite
+archive/{uid}/{version}/{UIFileName}   # downloaded zips (retention = N versions)
+cache/filelist.json  # last catalog copy + ETag
+staging/             # temporary extraction area
+```
+
+Downloads folder and AddOns folder are user settings. Defaults: `<user_data_dir>/archive` and `~/Documents/Elder Scrolls Online/live/AddOns` (taken from `gameconfig.json`, resolved per OS).
+
+### SQLite schema (first draft)
+
+```sql
+-- Catalog mirror of filelist.json (refreshed on each check). FTS5 for search.
+CREATE TABLE catalog (
+  uid INTEGER PRIMARY KEY, name TEXT, author TEXT, version TEXT, date_ms INTEGER,
+  category_id INTEGER, info_url TEXT, dirs TEXT /* JSON array */, downloads INTEGER,
+  favorites INTEGER, is_library INTEGER
+);
+CREATE VIRTUAL TABLE catalog_fts USING fts5(name, author, content='catalog', content_rowid='uid');
+
+-- Add-ons the user cares about.
+CREATE TABLE tracked (
+  uid INTEGER PRIMARY KEY REFERENCES catalog(uid),
+  mode TEXT NOT NULL CHECK (mode IN ('install','download_only','watch')),
+  favorite INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL,              -- 'rss' | 'scan' | 'search' | 'dependency'
+  installed_version TEXT,            -- NULL if not installed
+  installed_date_ms INTEGER,         -- catalog UIDate of installed version (primary update signal)
+  previous_version TEXT              -- for Undo bookkeeping
+);
+
+-- Which add-on owns which top-level folder in AddOns.
+CREATE TABLE installed_dir (
+  dir_name TEXT PRIMARY KEY,
+  uid INTEGER REFERENCES tracked(uid)   -- NULL = unmanaged
+);
+
+-- Downloaded zips kept for Undo.
+CREATE TABLE archive (
+  id INTEGER PRIMARY KEY, uid INTEGER, version TEXT, date_ms INTEGER,
+  file_name TEXT, path TEXT, md5 TEXT, size INTEGER, downloaded_at TEXT,
+  UNIQUE (uid, version)
+);
+
+CREATE TABLE denylist (uid INTEGER, version TEXT, created_at TEXT, PRIMARY KEY (uid, version));
+
+-- Every manifest found on disk, top-level or nested (see "Embedded libraries").
+CREATE TABLE provider (
+  name TEXT,              -- manifest base name, e.g. 'LibExtendedJournal'
+  addon_version INTEGER,  -- ## AddOnVersion, nullable
+  top_dir TEXT,           -- top-level AddOns folder it lives in, e.g. 'CharacterKnowledge'
+  rel_path TEXT,          -- path of its folder relative to AddOns
+  embedded INTEGER,       -- 1 if nested inside another add-on's folder
+  PRIMARY KEY (rel_path)
+);
+
+-- Parsed from manifests (## DependsOn / ## OptionalDependsOn), refreshed on install/scan.
+CREATE TABLE dependency (
+  provider_path TEXT REFERENCES provider(rel_path),  -- the dependent manifest
+  depends_on TEXT,        -- required add-on/library name (matches provider.name)
+  min_version INTEGER,    -- from "Name>=123", nullable
+  optional INTEGER,
+  PRIMARY KEY (provider_path, depends_on)
+);
+
+-- Candidates that need the user to confirm a match during the initial scan.
+CREATE TABLE match_candidate (dir_name TEXT, uid INTEGER, score REAL, PRIMARY KEY (dir_name, uid));
+
+CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT);   -- JSON values
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);      -- etag, last_check, last_ttc_update
+```
+
+Settings: `rss_url`, `archive_dir`, `addons_dir`, `versions_to_keep` (default 3), `theme` (`light|dark|auto`), `ttc_region`.
+
+## Package layout
+
+```text
+src/pyminion/
+  __main__.py            # entry point -> app.main()
+  app.py                 # QApplication bootstrap, theme, startup flow
+  paths.py               # platformdirs, AddOns default detection, path-safety helpers
+  settings.py            # typed settings backed by `setting` table
+  db/
+    connection.py        # connect, migrations (PRAGMA user_version)
+    schema.sql
+    repo.py              # queries (parameterized only)
+  net/
+    http.py              # httpx client: HTTPS-only, host allowlist, timeouts, size caps
+    esoui.py             # filelist / filedetails / gameconfig -> dataclasses
+    rss.py               # defusedxml parse -> list[uid]
+    ttc.py               # price table download
+  core/
+    manifest.py          # parse AddOn .txt/.addon manifests
+    scanner.py           # scan AddOns folder, nested libs
+    matcher.py           # folder -> catalog UID matching
+    deps.py              # dependency graph, missing deps, orphaned libraries
+    downloader.py        # stream to temp, MD5 verify, archive + retention
+    safezip.py           # validated extraction
+    installer.py         # install / clean replace / uninstall / undo, lock detection
+    updates.py           # compare catalog vs tracked, honoring denylist
+  ui/
+    main_window.py
+    addon_table.py       # QAbstractTableModel + proxy for filtering
+    search_dialog.py
+    match_dialog.py      # confirm ambiguous matches
+    settings_dialog.py
+    workers.py           # QRunnable + signals for background jobs
+tests/
+```
+
+`core/` and `net/` have no Qt imports, so they can be tested without a display.
+
+## Key flows
+
+### Startup
+
+1. Load settings. On first run, open Settings (AddOns folder, RSS URL) and then run the **initial scan**.
+2. Background: fetch `filelist.json` -> refresh `catalog`.
+3. Background: fetch RSS -> add any new favorite UIDs to `tracked` (`mode='install'`, `favorite=1`, `source='rss'`).
+4. Rescan the AddOns folder (pick up manual changes, refresh `dependency`).
+5. Compute updates and mark rows. **Notify and wait**: nothing is installed until the user clicks Update or Update All. `download_only` add-ons with updates are downloaded automatically (download, no install).
+6. If TTC is installed and `last_ttc_update` is more than 24h ago, refresh the price table.
+
+A **Refresh** button re-runs steps 2–5.
+
+### Initial scan / matching
+
+For each top-level folder in AddOns that has a manifest:
+
+1. Build an index `dir_name -> [catalog entries whose UIDir contains it]`.
+2. One candidate: auto-match.
+3. Several: score them. Prefer entries where `UIDir == [dir_name]` exactly, then name similarity between the manifest `## Title` (color codes stripped) and `UIName`, then author match (`## Author`), then download count. Auto-accept if the top score clearly beats the runner-up; otherwise put it in `match_candidate` for the Match dialog.
+4. None: **unmanaged** (listed, never touched by updates, can still be uninstalled).
+5. Installed version: the manifest `## Version` compared with the catalog `UIVersion`. Local version strings are inconsistent, so after a match we record the catalog `UIDate` as `installed_date_ms` **if the versions agree**. If they disagree, we mark the add-on "possibly outdated" and let the user update. After PyMinion installs something, `installed_date_ms` is exact.
+
+Measured on the dev machine: 36 folders, 28 unique matches, 8 multi-candidate (mostly patch/translation add-ons that reuse a folder name).
+
+Only **top-level** folders are matched to catalog entries. Nested manifests (e.g. `HarvestMap/Modules/HarvestMapAD`)
+are never treated as separate add-ons; they are recorded only as providers.
+
+### Embedded libraries
+
+Add-ons often ship their own copy of a library inside their folder. For example, the Extended Journal family
+(Character Knowledge, Loot Log, Item Set Browser, Collectibles Tracker, Raidificator) bundles `LibExtendedJournal`, and its
+ESOUI page tells users *not* to install it separately. ESO scans nested folders. When several copies of the same add-on name
+exist, it loads the one with the highest `## AddOnVersion` (**verify this rule in-game before relying on it**).
+
+Seen on the dev machine:
+
+| Top-level folder     | Embedded manifests                                                                             |
+| -------------------- | ---------------------------------------------------------------------------------------------- |
+| `CharacterKnowledge` | `LibExtendedJournal` 205031, `LibCharacterKnowledge` 301020 (standalone copy is older, 301010) |
+| `HarvestMap`         | `Libs/NodeDetection`, `Modules/HarvestMap*` (6)                                                |
+| `LibMediaProvider`   | `PC/LibMediaProvider-1.0`                                                                      |
+
+Rules:
+
+- **Scanner** walks each top-level folder up to 3 levels deep. It records every manifest whose folder name equals its file
+  base name in `provider` (no symlink following, depth/file-count caps).
+- **Satisfied dependency**: `depends_on` is satisfied if *any* provider (embedded or standalone) has that name and
+  `addon_version >= min_version`. The effective version is the highest one present. A dependency is only "missing" when no
+  provider satisfies it. Only then do we offer to install the standalone library.
+- **Uninstall / update of an add-on that carries embedded libraries**: before removing or replacing it, compute which
+  *other* add-ons are satisfied only by its embedded copies. Warn the user ("TraitBuddy relies on LibCharacterKnowledge
+  bundled in CharacterKnowledge") and offer to install or update the standalone library first.
+- **Orphaned standalone libraries**: a standalone library is orphaned when no remaining manifest depends on it. Embedded copies
+  are never offered for deletion separately; they go with their parent folder.
+- **Informational**: flag a standalone library that is older than an embedded copy (it's shadowed) or fully redundant.
+  Never auto-delete it.
+- **Dependency tree UI** shows where each dependency is satisfied from, e.g. `LibExtendedJournal 205031 (bundled in CharacterKnowledge)`.
+
+### Update detection
+
+`catalog.date_ms > tracked.installed_date_ms` (fallback: version string differs) **and** `(uid, catalog.version)` is not in `denylist`. A newer version than a denylisted one is offered normally.
+
+### Download
+
+1. `filedetails/{uid}` -> URL, filename, MD5.
+2. Stream to `staging/` through the hardened client (size cap, e.g. 200 MB). Verify MD5. Move into `archive/{uid}/{version}/`.
+3. Enforce retention: keep the newest `versions_to_keep` zips per add-on (always keep the one that's installed).
+
+### Install (clean replace)
+
+1. `safezip` extracts into a fresh `staging/<job>/` directory, with validation (see Security).
+2. The top-level folders in the zip should equal the catalog `UIDir` set. If not, warn the user.
+3. Lock check: for each target folder that exists, try renaming it to `AddOns/.<dir>.pyminion-old`. A `PermissionError` (Windows file locks) aborts and restores everything: "Please exit ESO and try again." On macOS/Linux, proceed while the game runs.
+4. Move the staged folders into AddOns. On any failure, roll back by restoring the `-old` folders.
+5. Delete the `-old` folders, update `tracked`, `installed_dir`, `provider`, and `dependency`.
+6. Check for missing dependencies (new `DependsOn` not satisfied by any provider, embedded or standalone) and offer to track/install them (`source='dependency'`).
+
+Before step 3 of an update, if the new version drops or downgrades an embedded library that other add-ons rely on, warn as in Uninstall step 1.
+
+### Uninstall
+
+1. Check for add-ons that only work because of libraries embedded in this one (see "Embedded libraries"). If there are any, warn and offer to install the standalone library first.
+2. Remove the add-on's owned folders (only names recorded in `installed_dir` for that UID, validated, inside AddOns).
+3. Compute standalone libraries that are now orphaned: libraries this add-on depended on that no remaining manifest depends on. Offer to remove them too.
+4. Never touch `SavedVariables`, `AddOnSettings.txt`, or anything outside the AddOns folder.
+
+### Undo
+
+Enabled only when an archived zip of an older version exists.
+
+1. Add `(uid, installed_version)` to `denylist`.
+2. Install the most recent archived older version (same clean-replace flow).
+3. Keep the denylisted zip until retention removes it.
+
+### Search
+
+FTS5 over `catalog` name/author, with filters (category, library-only, installed/tracked). Results can be tracked as `install`, `download_only`, or `watch`.
+
+## Security
+
+The threats: a hostile or compromised feed/API/CDN, malformed RSS, malicious zips (path traversal, symlinks, zip bombs), and HTML/markup injection into the UI.
+
+- **Network**: HTTPS only. Host allowlist (`api.mmoui.com`, `cdn.esoui.com`, `www.esoui.com`, `cdn-eso.mmoui.com`, TTC hosts). Every redirect hop is re-checked against the allowlist. Timeouts. Response size caps (JSON/RSS small, zips larger).
+- **Integrity**: verify MD5 from `filedetails` for every add-on zip before extraction. (MD5 only catches corruption, not tampering; we rely on TLS for authenticity.)
+- **RSS**: parse with `defusedxml` (no entities/DTDs). Accept only links matching `^https://www\.esoui\.com/downloads/info(\d+)-[\w.-]+\.html$`. Look the UID up in the catalog and ignore the feed's text.
+- **API fields**: validate types. Folder names (`UIDir`, zip top-level entries, scanned dirs) must match `^[A-Za-z0-9_][A-Za-z0-9_.\- ]{0,127}$`, must not be `.`/`..`, and must not collide with reserved names (`SavedVariables`).
+- **Zip extraction (`safezip`)**:
+  - reject absolute paths, drive letters, `..` components, backslash tricks (normalize `\` to `/` first), NUL bytes
+  - reject symlinks and other non-regular entries (check `external_attr` mode bits)
+  - cap file count, total uncompressed size, and per-file compression ratio (zip bomb)
+  - after joining, `resolved.is_relative_to(staging_root)` must hold for every path
+  - never use `ZipFile.extractall`; write each member ourselves
+- **Filesystem sandbox**: all writes go through a helper that resolves the path and asserts it is inside one of
+  `{addons_dir, archive_dir, user_data_dir}`. Deletes only target folders recorded as owned (or explicitly chosen unmanaged
+  folders), always directly under `addons_dir`, never following symlinks.
+- **UI**: all remote strings shown as plain text (`Qt.TextFormat.PlainText`). Qt labels auto-detect rich text otherwise.
+  BBCode descriptions are rendered by our own small whitelist converter, or shown as plain text. Links open only
+  if they are on the allowlisted ESOUI hosts.
+- **SQL**: parameterized queries only.
+
+## Concurrency
+
+Qt main thread for UI. Network and disk jobs run as `QRunnable`s on `QThreadPool` with a synchronous `httpx.Client`, and report results and progress via signals. Only one install/uninstall job runs at a time (serialized queue), so two jobs never touch AddOns at once. Downloads can run in parallel (small pool, e.g. 4).
+
+## Milestones
+
+1. **Skeleton**: project setup, settings, DB + migrations, empty main window, theme switching.
+2. **Read-only**: catalog fetch, scanner, manifest parser, matcher + Match dialog, add-on table with update badges and links.
+3. **Write path**: hardened HTTP, downloader + archive retention, safezip, installer (install/update/update all/uninstall).
+4. **Lifecycle**: Undo + denylist, download-only/watch modes, RSS import, dependency warnings, orphaned-library removal.
+5. **Extras**: search dialog, TTC price table, dependency tree view.

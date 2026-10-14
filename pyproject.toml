@@ -1,0 +1,38 @@
+[project]
+name = "pyminion"
+version = "0.1.0"
+description = "ESOUI add-on manager for Elder Scrolls Online"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "defusedxml>=0.7",
+    "httpx>=0.28",
+    "platformdirs>=4.3",
+    "pyside6>=6.8",
+]
+
+[project.scripts]
+pyminion = "pyminion.app:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
