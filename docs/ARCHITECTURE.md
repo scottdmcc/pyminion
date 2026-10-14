@@ -59,6 +59,8 @@ Downloads folder and AddOns folder are user settings. Defaults: `<user_data_dir>
 
 ### SQLite schema (first draft)
 
+The authoritative schema is `src/pyminion/db/migrations/`. Differences from this draft: `tracked.uid` has no foreign key to `catalog`, so an add-on removed from ESOUI stays tracked; `installed_dir.uid` is `ON DELETE SET NULL`; `dependency` cascades with `provider`.
+
 ```sql
 -- Catalog mirror of filelist.json (refreshed on each check). FTS5 for search.
 CREATE TABLE catalog (
@@ -120,6 +122,8 @@ CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT);   -- JSON values
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);      -- etag, last_check, last_ttc_update
 ```
 
+Set `PYMINION_DATA_DIR` to use a different data directory (tests, scratch runs).
+
 Settings: `rss_url`, `archive_dir`, `addons_dir`, `versions_to_keep` (default 3), `theme` (`light|dark|auto`), `ttc_region`.
 
 ## Package layout
@@ -132,7 +136,7 @@ src/pyminion/
   settings.py            # typed settings backed by `setting` table
   db/
     connection.py        # connect, migrations (PRAGMA user_version)
-    schema.sql
+    migrations/          # NNNN_description.sql, applied in order, one transaction each
     repo.py              # queries (parameterized only)
   net/
     http.py              # httpx client: HTTPS-only, host allowlist, timeouts, size caps
@@ -154,6 +158,7 @@ src/pyminion/
     search_dialog.py
     match_dialog.py      # confirm ambiguous matches
     settings_dialog.py
+    theme.py             # light/dark/auto via QStyleHints.setColorScheme (Fusion off macOS)
     workers.py           # QRunnable + signals for background jobs
 tests/
 ```
