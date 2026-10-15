@@ -34,10 +34,14 @@ def main() -> int:
     try:
         settings_store = SettingsStore(conn)
         apply_theme(app, settings_store.load().theme)
-        window = MainWindow(conn, settings_store)
+        window = MainWindow(conn, settings_store, db_path)
         window.show()
         if get_meta(conn, META_SETUP_COMPLETE) is None:
             QTimer.singleShot(0, window.run_first_time_setup)
-        return app.exec()
+        else:
+            QTimer.singleShot(0, window.refresh)
+        status = app.exec()
+        window.wait_for_background_jobs()
+        return status
     finally:
         conn.close()

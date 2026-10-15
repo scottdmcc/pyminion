@@ -15,7 +15,9 @@ DATA_DIR_ENV = "PYMINION_DATA_DIR"
 ESO_ADDONS_SUBPATH = Path("Elder Scrolls Online", "live", "AddOns")
 ESO_STEAM_APP_ID = "306130"
 
-_SAFE_DIR_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\- ]{0,127}")
+# Real add-on folders use characters like ' ! & + and spaces, so instead of allowlisting characters,
+# reject path separators, control characters, characters Windows forbids, and leading '.'/' '.
+_SAFE_DIR_NAME = re.compile(r'[^\x00-\x1f\x7f<>:"/\\|?*. ][^\x00-\x1f\x7f<>:"/\\|?*]{0,127}')
 _RESERVED_DIR_NAMES = frozenset(
     {"savedvariables", "con", "prn", "aux", "nul"}
     | {f"com{i}" for i in range(1, 10)}
@@ -78,7 +80,7 @@ def is_safe_dir_name(name: str) -> bool:
     return (
         _SAFE_DIR_NAME.fullmatch(name) is not None
         and not name.endswith((" ", "."))
-        and name.casefold() not in _RESERVED_DIR_NAMES
+        and name.split(".")[0].casefold() not in _RESERVED_DIR_NAMES
     )
 
 
@@ -93,3 +95,7 @@ def ensure_within(path: Path, *roots: Path) -> Path:
     if not any(resolved.is_relative_to(root.resolve()) for root in roots):
         raise UnsafePathError(f"{path} is outside the allowed directories")
     return resolved
+
+
+def catalog_cache_path() -> Path:
+    return data_dir() / "cache" / "filelist.json"

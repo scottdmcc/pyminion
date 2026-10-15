@@ -32,3 +32,37 @@ def qapp():
     from PySide6.QtWidgets import QApplication
 
     return QApplication.instance() or QApplication([])
+
+
+def write_addon(root: Path, rel_path: str, ext: str = ".txt", **fields: str) -> Path:
+    """Create AddOns/<rel_path>/<name><ext> with `## Key: value` lines (underscores -> no space)."""
+    folder = root / rel_path
+    folder.mkdir(parents=True, exist_ok=True)
+    lines = [f"## {key.replace('_', '')}: {value}" for key, value in fields.items()]
+    path = folder / f"{folder.name}{ext}"
+    path.write_text("\n".join([*lines, "", "main.lua", ""]), encoding="utf-8")
+    return path
+
+
+def catalog_json(*entries: dict) -> bytes:
+    """filelist.json bytes. Each entry needs uid/name/dirs; other fields get defaults."""
+    import json
+
+    raw = []
+    for e in entries:
+        uid = e["uid"]
+        raw.append(
+            {
+                "UID": str(uid),
+                "UICATID": str(e.get("cat", 1)),
+                "UIVersion": e.get("version", "1.0"),
+                "UIDate": e.get("date", 1_000),
+                "UIName": e["name"],
+                "UIAuthorName": e.get("author", "someone"),
+                "UIFileInfoURL": f"https://www.esoui.com/downloads/info{uid}-X.html",
+                "UIDownloadTotal": str(e.get("downloads", 10)),
+                "UIFavoriteTotal": "1",
+                "UIDir": e["dirs"],
+            }
+        )
+    return json.dumps(raw).encode()

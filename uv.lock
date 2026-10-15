@@ -159,7 +159,7 @@ requires-dist = [
     { name = "defusedxml", specifier = ">=0.7" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "platformdirs", specifier = ">=4.3" },
-    { name = "pyside6", specifier = ">=6.8" },
+    { name = "pyside6", specifier = ">=6.10" },
 ]
 
 [package.metadata.requires-dev]

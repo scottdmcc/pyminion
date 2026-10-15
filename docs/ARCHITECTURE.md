@@ -33,8 +33,9 @@ No auth. Discovered from `https://api.mmoui.com/v3/globalconfig.json` -> `gameco
 Notes:
 
 - **No archived versions** are exposed. Undo is possible only for versions PyMinion has kept locally.
-- The update check is a single `filelist.json` fetch, compared against local state. Use conditional requests (`ETag`/`If-Modified-Since`) if the server supports them, and cache the last copy.
-- The API is unofficial. Isolate it behind one module (`api/esoui.py`) and validate every field.
+- The update check is a single `filelist.json` fetch, compared against local state. The server sends no `ETag`/`Last-Modified` (only `Cache-Control: max-age=3600`), so it is downloaded on every refresh; the last good copy is cached as an offline fallback.
+- Names and authors can contain HTML entities (`&amp;`, `&#1048;`) and are unescaped on parse.
+- The API is unofficial. It is isolated in `net/esoui.py`, which validates every field and skips malformed entries.
 
 ### Favorites RSS feed
 
@@ -148,6 +149,9 @@ src/pyminion/
     scanner.py           # scan AddOns folder, nested libs
     matcher.py           # folder -> catalog UID matching
     deps.py              # dependency graph, missing deps, orphaned libraries
+    versions.py          # version string comparison
+    inventory.py         # rows for the main table
+    refresh.py           # fetch catalog -> scan -> match -> sync versions (worker thread)
     downloader.py        # stream to temp, MD5 verify, archive + retention
     safezip.py           # validated extraction
     installer.py         # install / clean replace / uninstall / undo, lock detection
@@ -184,9 +188,9 @@ For each top-level folder in AddOns that has a manifest:
 
 1. Build an index `dir_name -> [catalog entries whose UIDir contains it]`.
 2. One candidate: auto-match.
-3. Several: score them. Prefer entries where `UIDir == [dir_name]` exactly, then name similarity between the manifest `## Title` (color codes stripped) and `UIName`, then author match (`## Author`), then download count. Auto-accept if the top score clearly beats the runner-up; otherwise put it in `match_candidate` for the Match dialog.
+3. Several: score them (`core/matcher.py`). Signals: share of the entry's `UIDir` present locally (×2), `UIDir == [dir_name]` exactly (+1), title similarity to `UIName` (×2), catalog author appearing in the manifest `## Author` (+2), versions agree (+1.5), download count (tie-breaker only). Auto-accept when the top score beats the runner-up by ≥ 1.0; otherwise put it in `match_candidate` for the Match dialog. The user can also choose "leave unmanaged" (`installed_dir.unmanaged_confirmed`), which stops future prompts.
 4. None: **unmanaged** (listed, never touched by updates, can still be uninstalled).
-5. Installed version: the manifest `## Version` compared with the catalog `UIVersion`. Local version strings are inconsistent, so after a match we record the catalog `UIDate` as `installed_date_ms` **if the versions agree**. If they disagree, we mark the add-on "possibly outdated" and let the user update. After PyMinion installs something, `installed_date_ms` is exact.
+5. Installed version: the manifest `## Version` compared with the catalog `UIVersion` (`core/versions.py`: equal after normalizing, or equal number sequences, so `9.01` = `9.1`). If they agree we record the catalog `UIDate` as `installed_date_ms`. If not, the status is **Update available** when the local numbers are lower (`4.6.17` < `4.7`) and **Version differs** otherwise (e.g. no local version). After PyMinion installs something, `installed_date_ms` is exact. `tracked.manifest_version` remembers the last manifest version seen, so a rescan only resets these fields when the files on disk actually changed.
 
 Measured on the dev machine: 36 folders, 28 unique matches, 8 multi-candidate (mostly patch/translation add-ons that reuse a folder name).
 
@@ -226,7 +230,9 @@ Rules:
 
 ### Update detection
 
-`catalog.date_ms > tracked.installed_date_ms` (fallback: version string differs) **and** `(uid, catalog.version)` is not in `denylist`. A newer version than a denylisted one is offered normally.
+`catalog.date_ms > tracked.installed_date_ms` (fallback: version comparison, see above) **and** `(uid, catalog.version)` is not in `denylist`. A newer version than a denylisted one is offered normally. Statuses: Update available, Version differs, Up to date, Not installed, Not on ESOUI, Needs match, Unmanaged (`core/updates.py`).
+
+If the AddOns folder is missing at refresh time (e.g. an unmounted drive), the scan is skipped and recorded state is kept, so add-ons aren't all treated as deleted.
 
 ### Download
 
@@ -271,7 +277,7 @@ The threats: a hostile or compromised feed/API/CDN, malformed RSS, malicious zip
 - **Network**: HTTPS only. Host allowlist (`api.mmoui.com`, `cdn.esoui.com`, `www.esoui.com`, `cdn-eso.mmoui.com`, TTC hosts). Every redirect hop is re-checked against the allowlist. Timeouts. Response size caps (JSON/RSS small, zips larger).
 - **Integrity**: verify MD5 from `filedetails` for every add-on zip before extraction. (MD5 only catches corruption, not tampering; we rely on TLS for authenticity.)
 - **RSS**: parse with `defusedxml` (no entities/DTDs). Accept only links matching `^https://www\.esoui\.com/downloads/info(\d+)-[\w.-]+\.html$`. Look the UID up in the catalog and ignore the feed's text.
-- **API fields**: validate types. Folder names (`UIDir`, zip top-level entries, scanned dirs) must match `^[A-Za-z0-9_][A-Za-z0-9_.\- ]{0,127}$`, must not be `.`/`..`, and must not collide with reserved names (`SavedVariables`).
+- **API fields**: validate types. Folder names (`UIDir`, zip top-level entries, scanned dirs) must pass `paths.is_safe_dir_name`. Real add-ons use `' ! & +` and spaces, so instead of allowlisting characters it rejects path separators, control characters, characters Windows forbids (`<>:"/\|?*`), a leading `.` or space, a trailing `.` or space, Windows device names, and `SavedVariables`.
 - **Zip extraction (`safezip`)**:
   - reject absolute paths, drive letters, `..` components, backslash tricks (normalize `\` to `/` first), NUL bytes
   - reject symlinks and other non-regular entries (check `external_attr` mode bits)

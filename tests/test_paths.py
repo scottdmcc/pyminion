@@ -16,7 +16,19 @@ def test_default_addons_dir_ends_with_eso_path() -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["LibAddonMenu-2.0", "HarvestMap", "Dolgubon", "My Addon", "_lib", "a.b"]
+    "name",
+    [
+        "LibAddonMenu-2.0",
+        "HarvestMap",
+        "My Addon",
+        "_lib",
+        "a.b",
+        "StopIt!",
+        "Ravalox'QuestTracker",
+        "Blood & Treasure",
+        "CraftAutoLoot+Key",
+        "Сирень",
+    ],
 )
 def test_safe_dir_names(name: str) -> None:
     assert paths.is_safe_dir_name(name)
@@ -38,6 +50,15 @@ def test_safe_dir_names(name: str) -> None:
         "SavedVariables",
         "savedvariables",
         "CON",
+        "con.txt",
+        " leading",
+        "a:b",
+        "a|b",
+        "a*b",
+        'a"b',
+        "a?b",
+        "a<b",
+        "tab\tname",
         "lpt1",
         "x" * 129,
         "nul\x00",
