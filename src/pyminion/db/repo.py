@@ -225,6 +225,13 @@ def pending_matches(conn: sqlite3.Connection) -> list[PendingMatch]:
 # --- installed versions -------------------------------------------------------------------------
 
 
+def primary_dir(entry: CatalogEntry | None, dirs: Iterable[str]) -> str:
+    """The folder whose manifest version stands for the add-on: the first of the catalog's
+    folders that is installed, else the alphabetically first installed folder."""
+    dirs = sorted(dirs)
+    return next((d for d in entry.dirs if d in dirs), dirs[0]) if entry else dirs[0]
+
+
 def sync_installed_versions(conn: sqlite3.Connection, catalog: dict[int, CatalogEntry]) -> None:
     """Bring tracked.installed_* in line with the manifests on disk.
 
@@ -244,8 +251,7 @@ def sync_installed_versions(conn: sqlite3.Connection, catalog: dict[int, Catalog
         if not dirs:
             updates.append((None, None, None, uid))
             continue
-        primary = next((d for d in entry.dirs if d in dirs), None) if entry else None
-        local = local_versions.get(primary or sorted(dirs)[0], "")
+        local = local_versions.get(primary_dir(entry, dirs), "")
         if local == row["manifest_version"]:
             continue
         date_ms = entry.date_ms if entry and versions_agree(local, entry.version) else None
@@ -256,3 +262,139 @@ def sync_installed_versions(conn: sqlite3.Connection, catalog: dict[int, Catalog
             " WHERE uid = ?",
             updates,
         )
+
+
+# --- tracked add-ons and folder ownership -------------------------------------------------------
+
+
+def get_catalog_entry(conn: sqlite3.Connection, uid: int) -> CatalogEntry | None:
+    row = conn.execute("SELECT * FROM catalog WHERE uid = ?", (uid,)).fetchone()
+    return None if row is None else _catalog_entry(row)
+
+
+def get_tracked(conn: sqlite3.Connection, uid: int) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM tracked WHERE uid = ?", (uid,)).fetchone()
+
+
+def owned_dirs(conn: sqlite3.Connection, uid: int) -> list[str]:
+    rows = conn.execute(
+        "SELECT dir_name FROM installed_dir WHERE uid = ? ORDER BY dir_name", (uid,)
+    )
+    return [row[0] for row in rows]
+
+
+def dir_owners(conn: sqlite3.Connection, dirs: Iterable[str]) -> dict[str, int | None]:
+    """Owner uid (None = unmanaged) of each of `dirs` that is currently installed."""
+    owners = {}
+    for dir_name in dirs:
+        row = conn.execute(
+            "SELECT uid FROM installed_dir WHERE dir_name = ?", (dir_name,)
+        ).fetchone()
+        if row is not None:
+            owners[dir_name] = row["uid"]
+    return owners
+
+
+def addon_name(conn: sqlite3.Connection, uid: int) -> str:
+    row = conn.execute("SELECT name FROM catalog WHERE uid = ?", (uid,)).fetchone()
+    return row["name"] if row else f"add-on #{uid}"
+
+
+def record_install(
+    conn: sqlite3.Connection,
+    entry: CatalogEntry,
+    version: str,
+    date_ms: int,
+    dirs: Iterable[str],
+    previous_version: str | None,
+) -> None:
+    """Record that `entry` was installed by PyMinion into `dirs`. Call after save_scan so the
+    manifest version read back from disk is current."""
+    dirs = list(dirs)
+    local_versions = {
+        row["rel_path"]: row["version"]
+        for row in conn.execute("SELECT rel_path, version FROM provider WHERE embedded = 0")
+    }
+    manifest_version = local_versions.get(primary_dir(entry, dirs), "")
+    with conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO tracked (uid, mode, source) VALUES (?, 'install', 'search')",
+            (entry.uid,),
+        )
+        if previous_version and previous_version != version:
+            conn.execute(
+                "UPDATE tracked SET previous_version = ? WHERE uid = ?",
+                (previous_version, entry.uid),
+            )
+        conn.execute(
+            "UPDATE tracked SET installed_version = ?, installed_date_ms = ?, manifest_version = ?"
+            " WHERE uid = ?",
+            (version, date_ms, manifest_version, entry.uid),
+        )
+        for dir_name in dirs:
+            conn.execute(
+                "INSERT INTO installed_dir (dir_name, uid) VALUES (?, ?) ON CONFLICT (dir_name)"
+                " DO UPDATE SET uid = excluded.uid, unmanaged_confirmed = 0",
+                (dir_name, entry.uid),
+            )
+            conn.execute("DELETE FROM match_candidate WHERE dir_name = ?", (dir_name,))
+
+
+def remove_tracked(conn: sqlite3.Connection, uid: int) -> list[str]:
+    """Stop tracking an add-on that is not installed. Returns archive paths to delete."""
+    paths = [row["path"] for row in conn.execute("SELECT path FROM archive WHERE uid = ?", (uid,))]
+    with conn:
+        conn.execute("DELETE FROM archive WHERE uid = ?", (uid,))
+        conn.execute("DELETE FROM denylist WHERE uid = ?", (uid,))
+        conn.execute("DELETE FROM tracked WHERE uid = ?", (uid,))
+    return paths
+
+
+# --- archive ------------------------------------------------------------------------------------
+
+
+def find_archive(conn: sqlite3.Connection, uid: int, version: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM archive WHERE uid = ? AND version = ?", (uid, version)
+    ).fetchone()
+
+
+def add_archive(
+    conn: sqlite3.Connection,
+    uid: int,
+    version: str,
+    date_ms: int,
+    file_name: str,
+    rel_path: str,
+    md5: str,
+    size: int,
+) -> None:
+    with conn:
+        conn.execute(
+            "INSERT INTO archive (uid, version, date_ms, file_name, path, md5, size, downloaded_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now')) ON CONFLICT (uid, version) DO UPDATE"
+            " SET date_ms = excluded.date_ms, file_name = excluded.file_name,"
+            " path = excluded.path, md5 = excluded.md5, size = excluded.size,"
+            " downloaded_at = excluded.downloaded_at",
+            (uid, version, date_ms, file_name, rel_path, md5, size),
+        )
+
+
+def prune_archives(
+    conn: sqlite3.Connection, uid: int, keep: int, protect_date_ms: int | None
+) -> list[str]:
+    """Drop all but the newest `keep` archives of `uid`, never the one dated `protect_date_ms`
+    (the installed version). Returns the archive paths whose files should be deleted."""
+    rows = conn.execute(
+        "SELECT id, path, date_ms FROM archive WHERE uid = ? ORDER BY date_ms DESC", (uid,)
+    ).fetchall()
+    kept = [r for r in rows if r["date_ms"] == protect_date_ms]
+    for row in rows:
+        if len(kept) >= keep:
+            break
+        if row not in kept:
+            kept.append(row)
+    doomed = [r for r in rows if r not in kept]
+    with conn:
+        conn.executemany("DELETE FROM archive WHERE id = ?", [(r["id"],) for r in doomed])
+    return [r["path"] for r in doomed]

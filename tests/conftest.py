@@ -66,3 +66,33 @@ def catalog_json(*entries: dict) -> bytes:
             }
         )
     return json.dumps(raw).encode()
+
+
+def make_zip(
+    path: Path, files: dict[str, bytes | str], *, links: dict[str, str] | None = None
+) -> Path:
+    """Write a zip with `files` (name -> content; names ending in '/' are folders) and optional
+    symlink entries (name -> target)."""
+    import stat
+    import zipfile
+
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, content in files.items():
+            if name.endswith("/"):
+                zf.writestr(zipfile.ZipInfo(name), b"")
+            else:
+                zf.writestr(name, content)
+        for name, target in (links or {}).items():
+            info = zipfile.ZipInfo(name)
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(info, target)
+    return path
+
+
+def addon_zip(path: Path, folder: str, version: str, extra: dict[str, str] | None = None) -> Path:
+    files = {
+        f"{folder}/": b"",
+        f"{folder}/{folder}.txt": f"## Title: {folder}\n## Version: {version}\n{folder}.lua\n",
+        f"{folder}/{folder}.lua": f"-- {folder} {version}\n",
+    }
+    return make_zip(path, {**files, **(extra or {})})

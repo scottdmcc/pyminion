@@ -16,9 +16,11 @@ class AddonRow:
     installed_version: str  # "" if unknown or not installed
     latest_version: str
     status: Status
+    installed: bool
     dirs: tuple[str, ...]
     is_library: bool
     info_url: str = ""
+    mode: str = ""  # tracked mode: 'install' | 'download_only' | 'watch'; "" for folders
 
 
 def load_addon_rows(conn: sqlite3.Connection) -> list[AddonRow]:
@@ -54,10 +56,12 @@ def load_addon_rows(conn: sqlite3.Connection) -> list[AddonRow]:
                     latest=entry,
                     latest_denylisted=entry is not None and (entry.uid, entry.version) in denylist,
                 ),
+                installed=bool(dirs),
                 dirs=dirs or (entry.dirs if entry else ()),
                 is_library=bool(entry and entry.is_library)
                 or any(providers[d]["is_library"] for d in dirs if d in providers),
                 info_url=entry.info_url if entry else "",
+                mode=t["mode"],
             )
         )
     for dir_name in owned.get(None, ()):
@@ -70,6 +74,7 @@ def load_addon_rows(conn: sqlite3.Connection) -> list[AddonRow]:
                 installed_version=local["version"] if local else "",
                 latest_version="",
                 status=Status.NEEDS_MATCH if dir_name in pending else Status.UNMANAGED,
+                installed=True,
                 dirs=(dir_name,),
                 is_library=bool(local and local["is_library"]),
             )

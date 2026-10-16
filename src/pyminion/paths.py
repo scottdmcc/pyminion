@@ -18,8 +18,8 @@ ESO_STEAM_APP_ID = "306130"
 # Real add-on folders use characters like ' ! & + and spaces, so instead of allowlisting characters,
 # reject path separators, control characters, characters Windows forbids, and leading '.'/' '.
 _SAFE_DIR_NAME = re.compile(r'[^\x00-\x1f\x7f<>:"/\\|?*. ][^\x00-\x1f\x7f<>:"/\\|?*]{0,127}')
-_RESERVED_DIR_NAMES = frozenset(
-    {"savedvariables", "con", "prn", "aux", "nul"}
+_WINDOWS_DEVICE_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
     | {f"com{i}" for i in range(1, 10)}
     | {f"lpt{i}" for i in range(1, 10)}
 )
@@ -75,13 +75,19 @@ def default_addons_dir() -> Path:
     return next((p for p in candidates if p.is_dir()), candidates[0])
 
 
-def is_safe_dir_name(name: str) -> bool:
-    """True if `name` is acceptable as a single top-level add-on folder name on every OS."""
+def is_safe_path_component(name: str) -> bool:
+    """True if `name` is a safe single file or folder name on every OS (no separators, no `..`,
+    no hidden names, nothing Windows forbids)."""
     return (
         _SAFE_DIR_NAME.fullmatch(name) is not None
         and not name.endswith((" ", "."))
-        and name.split(".")[0].casefold() not in _RESERVED_DIR_NAMES
+        and name.split(".")[0].casefold() not in _WINDOWS_DEVICE_NAMES
     )
+
+
+def is_safe_dir_name(name: str) -> bool:
+    """True if `name` is acceptable as a top-level folder in AddOns."""
+    return is_safe_path_component(name) and name.casefold() != "savedvariables"
 
 
 def is_within(path: Path, root: Path) -> bool:

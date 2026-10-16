@@ -1,5 +1,7 @@
 """Hardened HTTP access: HTTPS only, host allowlist on every hop, timeouts, response size caps."""
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
@@ -66,9 +68,9 @@ def make_client() -> httpx.Client:
     )
 
 
-def get(client: httpx.Client, url: str, *, max_bytes: int) -> Response:
-    """GET `url`, following allowlisted redirects. Raises for non-2xx, disallowed URLs, or bodies
-    larger than `max_bytes` (measured after decompression)."""
+@contextmanager
+def _open(client: httpx.Client, url: str) -> Iterator[httpx.Response]:
+    """Stream a GET, following redirects only to allowlisted URLs. Raises for non-2xx."""
     for _ in range(MAX_REDIRECTS + 1):
         check_url(url)
         with client.stream("GET", url) as response:
@@ -76,14 +78,38 @@ def get(client: httpx.Client, url: str, *, max_bytes: int) -> Response:
                 url = urljoin(url, response.headers["Location"])
                 continue
             response.raise_for_status()
-            declared = response.headers.get("Content-Length")
-            if declared and declared.isdigit() and int(declared) > max_bytes:
-                raise ResponseTooLargeError(f"{url} declares {declared} bytes")
-            chunks, total = [], 0
-            for chunk in response.iter_bytes():
-                total += len(chunk)
-                if total > max_bytes:
-                    raise ResponseTooLargeError(f"{url} exceeded {max_bytes} bytes")
-                chunks.append(chunk)
-            return Response(url, response.status_code, response.headers, b"".join(chunks))
+            yield response
+            return
     raise httpx.TooManyRedirects(f"more than {MAX_REDIRECTS} redirects", request=None)
+
+
+def _capped_chunks(response: httpx.Response, max_bytes: int) -> Iterator[bytes]:
+    declared = response.headers.get("Content-Length")
+    if declared and declared.isdigit() and int(declared) > max_bytes:
+        raise ResponseTooLargeError(f"{response.url} declares {declared} bytes")
+    total = 0
+    for chunk in response.iter_bytes():
+        total += len(chunk)
+        if total > max_bytes:
+            raise ResponseTooLargeError(f"{response.url} exceeded {max_bytes} bytes")
+        yield chunk
+
+
+def get(client: httpx.Client, url: str, *, max_bytes: int) -> Response:
+    """GET `url` into memory. Raises for non-2xx, disallowed URLs, or bodies larger than
+    `max_bytes` (measured after decompression)."""
+    with _open(client, url) as response:
+        content = b"".join(_capped_chunks(response, max_bytes))
+        return Response(str(response.url), response.status_code, response.headers, content)
+
+
+def download(
+    client: httpx.Client, url: str, sink: Callable[[bytes], object], *, max_bytes: int
+) -> int:
+    """Stream `url` into `sink` chunk by chunk, with the same checks as get(). Returns the size."""
+    total = 0
+    with _open(client, url) as response:
+        for chunk in _capped_chunks(response, max_bytes):
+            sink(chunk)
+            total += len(chunk)
+    return total

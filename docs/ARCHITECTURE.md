@@ -51,9 +51,8 @@ If `TamrielTradeCentre` is installed: at startup, at most once per 24h, download
 
 ```text
 pyminion.db          # SQLite
-archive/{uid}/{version}/{UIFileName}   # downloaded zips (retention = N versions)
+archive/{uid}/{UIDate}/{UIFileName}   # downloaded zips (retention = N versions); default location, a setting
 cache/filelist.json  # last catalog copy + ETag
-staging/             # temporary extraction area
 ```
 
 Downloads folder and AddOns folder are user settings. Defaults: `<user_data_dir>/archive` and `~/Documents/Elder Scrolls Online/live/AddOns` (taken from `gameconfig.json`, resolved per OS).
@@ -154,7 +153,8 @@ src/pyminion/
     refresh.py           # fetch catalog -> scan -> match -> sync versions (worker thread)
     downloader.py        # stream to temp, MD5 verify, archive + retention
     safezip.py           # validated extraction
-    installer.py         # install / clean replace / uninstall / undo, lock detection
+    installer.py         # filesystem: clean replace, remove, lock detection, crash recovery
+    operations.py        # install/update/uninstall: API + archive + installer + database
     updates.py           # compare catalog vs tracked, honoring denylist
   ui/
     main_window.py
@@ -163,7 +163,7 @@ src/pyminion/
     match_dialog.py      # confirm ambiguous matches
     settings_dialog.py
     theme.py             # light/dark/auto via QStyleHints.setColorScheme (Fusion off macOS)
-    workers.py           # QRunnable + signals for background jobs
+    workers.py           # QRunnable + signals for background jobs (progress, exceptions)
 tests/
 ```
 
@@ -194,15 +194,11 @@ For each top-level folder in AddOns that has a manifest:
 
 Measured on the dev machine: 36 folders, 28 unique matches, 8 multi-candidate (mostly patch/translation add-ons that reuse a folder name).
 
-Only **top-level** folders are matched to catalog entries. Nested manifests (e.g. `HarvestMap/Modules/HarvestMapAD`)
-are never treated as separate add-ons; they are recorded only as providers.
+Only **top-level** folders are matched to catalog entries. Nested manifests (e.g. `HarvestMap/Modules/HarvestMapAD`) are never treated as separate add-ons; they are recorded only as providers.
 
 ### Embedded libraries
 
-Add-ons often ship their own copy of a library inside their folder. For example, the Extended Journal family
-(Character Knowledge, Loot Log, Item Set Browser, Collectibles Tracker, Raidificator) bundles `LibExtendedJournal`, and its
-ESOUI page tells users *not* to install it separately. ESO scans nested folders. When several copies of the same add-on name
-exist, it loads the one with the highest `## AddOnVersion` (**verify this rule in-game before relying on it**).
+Add-ons often ship their own copy of a library inside their folder. For example, the Extended Journal family (Character Knowledge, Loot Log, Item Set Browser, Collectibles Tracker, Raidificator) bundles `LibExtendedJournal`, and its ESOUI page tells users *not* to install it separately. ESO scans nested folders. When several copies of the same add-on name exist, it loads the one with the highest `## AddOnVersion` (**verify this rule in-game before relying on it**).
 
 Seen on the dev machine:
 
@@ -214,18 +210,11 @@ Seen on the dev machine:
 
 Rules:
 
-- **Scanner** walks each top-level folder up to 3 levels deep. It records every manifest whose folder name equals its file
-  base name in `provider` (no symlink following, depth/file-count caps).
-- **Satisfied dependency**: `depends_on` is satisfied if *any* provider (embedded or standalone) has that name and
-  `addon_version >= min_version`. The effective version is the highest one present. A dependency is only "missing" when no
-  provider satisfies it. Only then do we offer to install the standalone library.
-- **Uninstall / update of an add-on that carries embedded libraries**: before removing or replacing it, compute which
-  *other* add-ons are satisfied only by its embedded copies. Warn the user ("TraitBuddy relies on LibCharacterKnowledge
-  bundled in CharacterKnowledge") and offer to install or update the standalone library first.
-- **Orphaned standalone libraries**: a standalone library is orphaned when no remaining manifest depends on it. Embedded copies
-  are never offered for deletion separately; they go with their parent folder.
-- **Informational**: flag a standalone library that is older than an embedded copy (it's shadowed) or fully redundant.
-  Never auto-delete it.
+- **Scanner** walks each top-level folder up to 3 levels deep. It records every manifest whose folder name equals its file base name in `provider` (no symlink following, depth/file-count caps).
+- **Satisfied dependency**: `depends_on` is satisfied if *any* provider (embedded or standalone) has that name and `addon_version >= min_version`. The effective version is the highest one present. A dependency is only "missing" when no provider satisfies it. Only then do we offer to install the standalone library.
+- **Uninstall / update of an add-on that carries embedded libraries**: before removing or replacing it, compute which *other* add-ons are satisfied only by its embedded copies. Warn the user ("TraitBuddy relies on LibCharacterKnowledge bundled in CharacterKnowledge") and offer to install or update the standalone library first.
+- **Orphaned standalone libraries**: a standalone library is orphaned when no remaining manifest depends on it. Embedded copies are never offered for deletion separately; they go with their parent folder.
+- **Informational**: flag a standalone library that is older than an embedded copy (it's shadowed) or fully redundant. Never auto-delete it.
 - **Dependency tree UI** shows where each dependency is satisfied from, e.g. `LibExtendedJournal 205031 (bundled in CharacterKnowledge)`.
 
 ### Update detection
@@ -236,25 +225,28 @@ If the AddOns folder is missing at refresh time (e.g. an unmounted drive), the s
 
 ### Download
 
-1. `filedetails/{uid}` -> URL, filename, MD5.
-2. Stream to `staging/` through the hardened client (size cap, e.g. 200 MB). Verify MD5. Move into `archive/{uid}/{version}/`.
-3. Enforce retention: keep the newest `versions_to_keep` zips per add-on (always keep the one that's installed).
+1. `filedetails/{uid}` -> URL, filename, MD5 (`net/esoui.fetch_file_details`). Downloads come straight from `cdn.esoui.com` (no redirects observed).
+2. If the archive already holds this version with a matching MD5, reuse it. Otherwise stream to a temp file next to its final place through the hardened client (200 MB cap), verify the MD5, then rename into `archive/{uid}/{UIDate}/{UIFileName}` (`core/downloader.py`). The release timestamp names the folder because version strings can contain anything. `archive.path` is stored relative to the archive folder.
+3. After a successful install, enforce retention: keep the newest `versions_to_keep` zips per add-on, always including the installed one.
 
 ### Install (clean replace)
 
-1. `safezip` extracts into a fresh `staging/<job>/` directory, with validation (see Security).
-2. The top-level folders in the zip should equal the catalog `UIDir` set. If not, warn the user.
-3. Lock check: for each target folder that exists, try renaming it to `AddOns/.<dir>.pyminion-old`. A `PermissionError` (Windows file locks) aborts and restores everything: "Please exit ESO and try again." On macOS/Linux, proceed while the game runs.
-4. Move the staged folders into AddOns. On any failure, roll back by restoring the `-old` folders.
-5. Delete the `-old` folders, update `tracked`, `installed_dir`, `provider`, and `dependency`.
-6. Check for missing dependencies (new `DependsOn` not satisfied by any provider, embedded or standalone) and offer to track/install them (`source='dependency'`).
+1. **Folder conflicts**: if a top-level folder in the zip is owned by a *different* tracked add-on (e.g. a bundle that ships its own copy of a library), stop with `FolderConflictError`. A single install asks the user and retries with `replace_conflicts=True`, which transfers ownership. Update All skips it and reports it. Unmanaged folders with the same name are simply taken over.
+2. `safezip` extracts into `AddOns/.pyminion-staging-<id>/` (`core/installer.py`). Staging inside AddOns keeps every later step a same-volume rename, even when AddOns is on another drive. Hidden names are ignored by the scanner and rejected as add-on folder names.
+3. The top-level folders in the zip should equal the catalog `UIDir` set. If not, it's reported as a warning.
+4. Lock check: for each target folder that exists, rename it to `AddOns/.<dir>.pyminion-old`. A `PermissionError` (Windows file locks) aborts and restores everything: "If ESO is running, exit it and try again." On macOS/Linux, proceed while the game runs. Symlinked add-on folders are never replaced.
+5. Move the staged folders into AddOns. On any failure, roll back by restoring the `-old` folders.
+6. Delete the `-old` folders and the staging folder. Folders the previous version had that the new one doesn't are removed too (clean replace). Rescan, then `record_install` sets `installed_version`/`installed_date_ms` from the release and `previous_version` from what was installed before.
+7. `recover_leftovers` runs before each install and on refresh. After a crash it deletes staging folders and either deletes each `-old` backup (if the replacement is in place) or restores it.
+8. Update All installs each add-on in turn. One failure doesn't stop the rest, except a locked AddOns folder, which skips the remaining add-ons.
+9. Check for missing dependencies (new `DependsOn` not satisfied by any provider, embedded or standalone) and offer to track/install them (`source='dependency'`).
 
 Before step 3 of an update, if the new version drops or downgrades an embedded library that other add-ons rely on, warn as in Uninstall step 1.
 
 ### Uninstall
 
 1. Check for add-ons that only work because of libraries embedded in this one (see "Embedded libraries"). If there are any, warn and offer to install the standalone library first.
-2. Remove the add-on's owned folders (only names recorded in `installed_dir` for that UID, validated, inside AddOns).
+2. Remove the add-on's owned folders (only names recorded in `installed_dir` for that UID, validated, inside AddOns). Like install, everything is renamed aside first, so a locked file leaves AddOns untouched instead of half-deleted. The add-on stays in the list as **Not installed**, with its archive, so it can be reinstalled or rolled back; **Remove from List** stops tracking it and deletes its archived zips. Unmanaged folders can be uninstalled directly.
 3. Compute standalone libraries that are now orphaned: libraries this add-on depended on that no remaining manifest depends on. Offer to remove them too.
 4. Never touch `SavedVariables`, `AddOnSettings.txt`, or anything outside the AddOns folder.
 
@@ -284,17 +276,15 @@ The threats: a hostile or compromised feed/API/CDN, malformed RSS, malicious zip
   - cap file count, total uncompressed size, and per-file compression ratio (zip bomb)
   - after joining, `resolved.is_relative_to(staging_root)` must hold for every path
   - never use `ZipFile.extractall`; write each member ourselves
-- **Filesystem sandbox**: all writes go through a helper that resolves the path and asserts it is inside one of
-  `{addons_dir, archive_dir, user_data_dir}`. Deletes only target folders recorded as owned (or explicitly chosen unmanaged
-  folders), always directly under `addons_dir`, never following symlinks.
-- **UI**: all remote strings shown as plain text (`Qt.TextFormat.PlainText`). Qt labels auto-detect rich text otherwise.
-  BBCode descriptions are rendered by our own small whitelist converter, or shown as plain text. Links open only
-  if they are on the allowlisted ESOUI hosts.
+- **Filesystem sandbox**: all writes go through a helper that resolves the path and asserts it is inside one of `{addons_dir, archive_dir, user_data_dir}`. Deletes only target folders recorded as owned (or explicitly chosen unmanaged folders), always directly under `addons_dir`, never following symlinks.
+- **UI**: all remote strings shown as plain text (`Qt.TextFormat.PlainText`). Qt labels auto-detect rich text otherwise. BBCode descriptions are rendered by our own small whitelist converter, or shown as plain text. Links open only if they are on the allowlisted ESOUI hosts.
 - **SQL**: parameterized queries only.
 
 ## Concurrency
 
-Qt main thread for UI. Network and disk jobs run as `QRunnable`s on `QThreadPool` with a synchronous `httpx.Client`, and report results and progress via signals. Only one install/uninstall job runs at a time (serialized queue), so two jobs never touch AddOns at once. Downloads can run in parallel (small pool, e.g. 4).
+Qt main thread for UI. Network and disk jobs run as `QRunnable`s on `QThreadPool` with a synchronous `httpx.Client`, and report results, progress and exceptions via signals. **One background job at a time** (refresh, install, uninstall): the window is "busy" while one runs and its actions are disabled, so two jobs never touch AddOns or the database at once. Downloads are sequential for now.
+
+SQLite connections can't be shared across threads: jobs open their own connection, and anything they need from the UI's connection (e.g. settings) is read on the UI thread before the job starts.
 
 ## Milestones
 

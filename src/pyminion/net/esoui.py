@@ -13,19 +13,22 @@ from typing import Any
 import httpx
 
 from pyminion.net import http
-from pyminion.paths import is_safe_dir_name
+from pyminion.paths import is_safe_dir_name, is_safe_path_component
 
 log = logging.getLogger(__name__)
 
 API_BASE = "https://api.mmoui.com/v3/game/ESO/"
 FILELIST_URL = API_BASE + "filelist.json"
 FILELIST_MAX_BYTES = 32 * 1024 * 1024
+FILEDETAILS_URL = API_BASE + "filedetails/{uid}.json"
+FILEDETAILS_MAX_BYTES = 4 * 1024 * 1024
 
 # gameconfig.json "AddOnLibraries". Hard-coded until we fetch gameconfig.
 LIBRARY_CATEGORY_IDS = frozenset({53})
 
 _INFO_URL = re.compile(r"https://www\.esoui\.com/downloads/info(\d+)-[^\s/?#]*\.html")
 _MAX_TEXT = 300
+_MD5 = re.compile(r"[0-9a-f]{32}")
 
 
 class CatalogError(Exception):
@@ -116,6 +119,54 @@ def parse_filelist(data: bytes) -> list[CatalogEntry]:
     if not entries:
         raise CatalogError("filelist contains no usable entries")
     return list(entries.values())
+
+
+@dataclass(frozen=True)
+class FileDetails:
+    """What's needed to download the current release of one add-on."""
+
+    uid: int
+    version: str
+    date_ms: int
+    file_name: str  # safe to use as a file name
+    download_url: str
+    md5: str  # lowercase hex
+
+
+def parse_file_details(data: bytes, uid: int) -> FileDetails:
+    try:
+        raw = json.loads(data)
+        if isinstance(raw, list):  # the API wraps the object in a one-element array
+            raw = raw[0]
+        if not isinstance(raw, dict) or _int(raw["UID"]) != uid:
+            raise ValueError("unexpected add-on details")
+        url, md5 = raw["UIDownload"], raw["UIMD5"]
+        if not isinstance(url, str) or not http.is_allowed_url(url):
+            raise ValueError(f"unexpected download URL {url!r}")
+        if not isinstance(md5, str) or not _MD5.fullmatch(md5.lower()):
+            raise ValueError("missing or malformed MD5")
+        file_name = raw.get("UIFileName")
+        if not (
+            isinstance(file_name, str)
+            and file_name.lower().endswith(".zip")
+            and is_safe_path_component(file_name)
+        ):
+            file_name = f"{uid}.zip"
+        return FileDetails(
+            uid=uid,
+            version=_text(raw["UIVersion"]),
+            date_ms=_int(raw["UIDate"]),
+            file_name=file_name,
+            download_url=url,
+            md5=md5.lower(),
+        )
+    except (IndexError, KeyError, TypeError, ValueError) as exc:
+        raise CatalogError(f"bad details for add-on {uid}: {exc}") from exc
+
+
+def fetch_file_details(client: httpx.Client, uid: int) -> FileDetails:
+    url = FILEDETAILS_URL.format(uid=uid)
+    return parse_file_details(http.get(client, url, max_bytes=FILEDETAILS_MAX_BYTES).content, uid)
 
 
 @dataclass(frozen=True)

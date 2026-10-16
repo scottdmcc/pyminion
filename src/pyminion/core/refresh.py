@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 
+from pyminion.core.installer import recover_leftovers
 from pyminion.core.matcher import MatchStatus, match_folders
 from pyminion.core.scanner import scan_addons
 from pyminion.db import repo
@@ -54,6 +55,7 @@ def refresh(
         if not addons_dir.is_dir():
             return RefreshReport(len(catalog), from_cache, catalog_error, True, 0, 0, 0)
 
+        recover_leftovers(addons_dir)  # finish or undo an install that was interrupted
         folders = scan_addons(addons_dir)
         repo.save_scan(conn, folders)
         unresolved = repo.unresolved_dirs(conn)
