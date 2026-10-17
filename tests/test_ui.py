@@ -222,3 +222,120 @@ def test_locked_addons_shows_warning(ui, monkeypatch: pytest.MonkeyPatch) -> Non
     ui.settle()
     assert warnings == ["AddOns folder in use"]
     assert ui.refresh_action.isEnabled()  # no longer busy
+
+
+# --- milestone 4: undo, modes, favorites feed, dependencies ---------------------------------------
+
+from test_operations import manifest  # noqa: E402
+
+from pyminion.ui import main_window  # noqa: E402
+
+
+def test_undo_from_window(ui, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = ui.env
+    ops = env.ops()
+    for i, version in enumerate(["1.0", "2.0"]):
+        env.esoui.release(1, "Foo", version, 1000 * (i + 1), ["Foo"])
+        env.refresh()
+        ops.install(1)
+    ui.reload_rows()
+    ui.select("Foo")
+    assert ui.undo_action.isEnabled()
+    asked = answer_yes(monkeypatch)
+    ui.undo_action.trigger()
+    ui.settle()
+    assert asked and "2.0 → 1.0" in asked[0]
+    assert "## Version: 1.0" in (env.addons / "Foo" / "Foo.txt").read_text()
+    assert "Rolled Foo back to 1.0" in ui.statusBar().currentMessage()
+    assert ui.selected_rows()[0].status is Status.ROLLED_BACK  # selection kept across reload
+    assert not ui.undo_action.isEnabled()
+    assert not ui.update_all_action.isEnabled()
+
+
+def test_download_only_mode_downloads(ui) -> None:
+    env = ui.env
+    env.esoui.release(1, "Foo", "1.0", 1000, ["Foo"])
+    write_addon(env.addons, "Foo", Version="1.0")
+    ui.refresh()
+    ui.settle()
+    ui.select("Foo")
+    assert ui.mode_actions["install"].isChecked()
+    ui.mode_actions["download_only"].trigger()
+    ui.settle()
+    assert env.archives() == ["1/1000/Foo-1.0.zip"]
+    assert ui.selected_rows()[0].status is Status.DOWNLOADED
+    assert ui.mode_actions["download_only"].isChecked()
+    assert not ui.update_action.isEnabled()
+
+
+def test_install_offers_missing_library(ui, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = ui.env
+    env.esoui.release(
+        1, "Foo", "1.0", 1000, ["Foo"], files={"Foo/Foo.txt": manifest("Foo", DependsOn="LibA")}
+    )
+    env.esoui.release(2, "LibA", "1.0", 1000, ["LibA"], cat=53)
+    ui.refresh()
+    ui.settle()
+    env_conn = connect(env.db)
+    env_conn.execute("INSERT INTO tracked (uid, mode, source) VALUES (1, 'install', 'search')")
+    env_conn.commit()
+    env_conn.close()
+    ui.reload_rows()
+    ui.select("Foo")
+    asked = answer_yes(monkeypatch)
+    ui.update_action.trigger()
+    ui.settle()
+    assert asked and "LibA — needed by Foo" in asked[0]
+    assert (env.addons / "LibA").is_dir()
+    assert ui.deps_banner.isHidden()
+
+
+def test_missing_library_banner(ui) -> None:
+    env = ui.env
+    env.esoui.release(2, "LibA", "1.0", 1000, ["LibA"], cat=53)
+    write_addon(env.addons, "MyOwn", DependsOn="LibA")
+    ui.refresh()
+    ui.settle()
+    assert not ui.deps_banner.isHidden()
+    assert "MyOwn needs LibA" in ui.deps_banner_label.text()
+
+
+def test_uninstall_warns_and_installs_bundled_library(ui, monkeypatch) -> None:
+    env = ui.env
+    bundled = {
+        "CharacterKnowledge/CharacterKnowledge.txt": manifest("CharacterKnowledge"),
+        "CharacterKnowledge/Libs/LibEJ/LibEJ.txt": manifest("LibEJ"),
+    }
+    env.esoui.release(1, "CharacterKnowledge", "1.0", 1000, ["CharacterKnowledge"], files=bundled)
+    env.esoui.release(2, "LibEJ", "1.0", 1000, ["LibEJ"], cat=53)
+    write_addon(env.addons, "TraitBuddy", DependsOn="LibEJ")
+    env.refresh()
+    env.ops().install(1)
+    ui.reload_rows()
+    ui.select("CharacterKnowledge")
+    texts = []
+
+    def choose(parent, title, text, choices):
+        texts.append(text)
+        return 0  # install the library, then uninstall
+
+    monkeypatch.setattr(main_window, "ask_choice", choose)
+    ui.uninstall_action.trigger()
+    ui.settle()
+    assert "TraitBuddy needs LibEJ (bundled in CharacterKnowledge)" in texts[0]
+    assert (env.addons / "LibEJ").is_dir()
+    assert not (env.addons / "CharacterKnowledge").exists()
+
+
+def test_uninstall_offers_orphans(ui, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = ui.env
+    write_addon(env.addons, "MyOwn", DependsOn="LibC")
+    write_addon(env.addons, "LibC", IsLibrary="true")
+    ui.refresh()
+    ui.settle()
+    ui.select("MyOwn")
+    asked = answer_yes(monkeypatch)
+    ui.uninstall_action.trigger()
+    ui.settle()
+    assert len(asked) == 2 and "LibC" in asked[1]
+    assert list(env.addons.iterdir()) == []

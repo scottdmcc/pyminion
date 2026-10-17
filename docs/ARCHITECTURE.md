@@ -39,7 +39,13 @@ Notes:
 
 ### Favorites RSS feed
 
-Only used to **import favorites** as tracked add-ons. Each item links to an add-on page (`https://www.esoui.com/downloads/info{UID}-{slug}.html`). We take the UID from the link and ignore everything else in the item. Favoriting or unfavoriting in PyMinion is local only.
+Only used to **import favorites** as tracked add-ons (`net/rss.py`). Each item links to an add-on page (`https://www.esoui.com/downloads/info{UID}-{slug}.html`, or `.../fileinfo.php?id={UID}`). We take the UID from the link, look it up in the catalog, and ignore everything else in the item. RSS 2.0 and Atom are accepted.
+
+- Each UID is imported **once** (`rss_seen` table). Removing an imported add-on from the list in PyMinion sticks, even while it's still a favorite on ESOUI.
+- New favorites are tracked as `mode='install'`, `source='rss'` and show as **Not installed**. Nothing is installed automatically.
+- The import runs after the scan and matching, so favorites that are already installed are left alone and don't count as "added".
+- There is no separate favorite flag inside PyMinion. The spec's "favorite, but don't download" is the **Watch** mode.
+- A feed failure is reported in the status bar and doesn't stop the refresh.
 
 ### Tamriel Trade Centre
 
@@ -47,7 +53,15 @@ If `TamrielTradeCentre` is installed: at startup, at most once per 24h, download
 
 ## Local data
 
-`platformdirs.user_data_dir("PyMinion")`:
+Everything PyMinion stores lives in its data directory, `platformdirs.user_data_dir("PyMinion", appauthor=False)` (`paths.data_dir()`):
+
+| OS      | Default data directory                                              |
+| ------- | ------------------------------------------------------------------- |
+| macOS   | `~/Library/Application Support/PyMinion`                            |
+| Windows | `%LOCALAPPDATA%\PyMinion` (`C:\Users\<you>\AppData\Local\PyMinion`) |
+| Linux   | `$XDG_DATA_HOME/PyMinion`, normally `~/.local/share/PyMinion`       |
+
+Set the `PYMINION_DATA_DIR` environment variable to use a different directory instead (tests, scratch runs, or keeping the database somewhere synced). `~` is expanded.
 
 ```text
 pyminion.db          # SQLite
@@ -55,7 +69,7 @@ archive/{uid}/{UIDate}/{UIFileName}   # downloaded zips (retention = N versions)
 cache/filelist.json  # last catalog copy + ETag
 ```
 
-Downloads folder and AddOns folder are user settings. Defaults: `<user_data_dir>/archive` and `~/Documents/Elder Scrolls Online/live/AddOns` (taken from `gameconfig.json`, resolved per OS).
+Downloads folder and AddOns folder are user settings. Defaults: `<data directory>/archive`, and `Elder Scrolls Online/live/AddOns` inside the user's Documents folder (`paths.default_addons_dir()`; on Linux it also checks the Steam Proton prefix).
 
 ### SQLite schema (first draft)
 
@@ -74,7 +88,7 @@ CREATE VIRTUAL TABLE catalog_fts USING fts5(name, author, content='catalog', con
 CREATE TABLE tracked (
   uid INTEGER PRIMARY KEY REFERENCES catalog(uid),
   mode TEXT NOT NULL CHECK (mode IN ('install','download_only','watch')),
-  favorite INTEGER NOT NULL DEFAULT 0,
+  favorite INTEGER NOT NULL DEFAULT 0,  -- unused (from 0001; kept to avoid a table rebuild)
   source TEXT NOT NULL,              -- 'rss' | 'scan' | 'search' | 'dependency'
   installed_version TEXT,            -- NULL if not installed
   installed_date_ms INTEGER,         -- catalog UIDate of installed version (primary update signal)
@@ -118,11 +132,10 @@ CREATE TABLE dependency (
 -- Candidates that need the user to confirm a match during the initial scan.
 CREATE TABLE match_candidate (dir_name TEXT, uid INTEGER, score REAL, PRIMARY KEY (dir_name, uid));
 
+CREATE TABLE rss_seen (uid INTEGER PRIMARY KEY, seen_at TEXT);  -- favorites already imported
 CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT);   -- JSON values
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);      -- etag, last_check, last_ttc_update
 ```
-
-Set `PYMINION_DATA_DIR` to use a different data directory (tests, scratch runs).
 
 Settings: `rss_url`, `archive_dir`, `addons_dir`, `versions_to_keep` (default 3), `theme` (`light|dark|auto`), `ttc_region`.
 
@@ -147,7 +160,7 @@ src/pyminion/
     manifest.py          # parse AddOn .txt/.addon manifests
     scanner.py           # scan AddOns folder, nested libs
     matcher.py           # folder -> catalog UID matching
-    deps.py              # dependency graph, missing deps, orphaned libraries
+    deps.py              # dependency graph: satisfied/missing, broken by removal, orphaned libraries
     versions.py          # version string comparison
     inventory.py         # rows for the main table
     refresh.py           # fetch catalog -> scan -> match -> sync versions (worker thread)
@@ -175,7 +188,7 @@ tests/
 
 1. Load settings. On first run, open Settings (AddOns folder, RSS URL) and then run the **initial scan**.
 2. Background: fetch `filelist.json` -> refresh `catalog`.
-3. Background: fetch RSS -> add any new favorite UIDs to `tracked` (`mode='install'`, `favorite=1`, `source='rss'`).
+3. Background: fetch RSS -> add any new favorite UIDs to `tracked` (`mode='install'`, `source='rss'`).
 4. Rescan the AddOns folder (pick up manual changes, refresh `dependency`).
 5. Compute updates and mark rows. **Notify and wait**: nothing is installed until the user clicks Update or Update All. `download_only` add-ons with updates are downloaded automatically (download, no install).
 6. If TTC is installed and `last_ttc_update` is more than 24h ago, refresh the price table.
@@ -213,13 +226,25 @@ Rules:
 - **Scanner** walks each top-level folder up to 3 levels deep. It records every manifest whose folder name equals its file base name in `provider` (no symlink following, depth/file-count caps).
 - **Satisfied dependency**: `depends_on` is satisfied if *any* provider (embedded or standalone) has that name and `addon_version >= min_version`. The effective version is the highest one present. A dependency is only "missing" when no provider satisfies it. Only then do we offer to install the standalone library.
 - **Uninstall / update of an add-on that carries embedded libraries**: before removing or replacing it, compute which *other* add-ons are satisfied only by its embedded copies. Warn the user ("TraitBuddy relies on LibCharacterKnowledge bundled in CharacterKnowledge") and offer to install or update the standalone library first.
-- **Orphaned standalone libraries**: a standalone library is orphaned when no remaining manifest depends on it. Embedded copies are never offered for deletion separately; they go with their parent folder.
+- **Orphaned standalone libraries**: a standalone library is orphaned when no remaining manifest requires it. `OptionalDependsOn` doesn't count: add-ons list libraries they merely integrate with there (for load order) and work without them; LibAddonMenu-2.0, for example, optionally depends on LibHarvensAddonSettings. Embedded copies are never offered for deletion separately; they go with their parent folder.
 - **Informational**: flag a standalone library that is older than an embedded copy (it's shadowed) or fully redundant. Never auto-delete it.
 - **Dependency tree UI** shows where each dependency is satisfied from, e.g. `LibExtendedJournal 205031 (bundled in CharacterKnowledge)`.
 
 ### Update detection
 
-`catalog.date_ms > tracked.installed_date_ms` (fallback: version comparison, see above) **and** `(uid, catalog.version)` is not in `denylist`. A newer version than a denylisted one is offered normally. Statuses: Update available, Version differs, Up to date, Not installed, Not on ESOUI, Needs match, Unmanaged (`core/updates.py`).
+`catalog.date_ms > tracked.installed_date_ms` (fallback: version comparison, see above) **and** `(uid, catalog.version)` is not in `denylist`. A newer version than a denylisted one is offered normally. Statuses (`core/updates.py`): Update available, Version differs, Not downloaded, Up to date, Rolled back, Downloaded, Not installed, Not on ESOUI, Needs match, Unmanaged.
+
+### Modes
+
+Each tracked add-on has a mode (Add-ons ▸ Mode, or the context menu):
+
+| Mode                      | Behavior                                                                                                                                                                                                                       |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Install updates (default) | Updates are offered with Update / Update All.                                                                                                                                                                                  |
+| Download only             | The latest release is downloaded to the Downloads folder automatically after each refresh (and when the mode is chosen), but never installed. Status is **Downloaded** or **Not downloaded**. Works without the AddOns folder. |
+| Watch                     | Updates are shown but never offered for install.                                                                                                                                                                               |
+
+The Mode column is blank for the default, so the exceptions stand out. "Show Downloaded Files" opens an add-on's folder in the Downloads folder.
 
 If the AddOns folder is missing at refresh time (e.g. an unmounted drive), the scan is skipped and recorded state is kept, so add-ons aren't all treated as deleted.
 
@@ -239,24 +264,32 @@ If the AddOns folder is missing at refresh time (e.g. an unmounted drive), the s
 6. Delete the `-old` folders and the staging folder. Folders the previous version had that the new one doesn't are removed too (clean replace). Rescan, then `record_install` sets `installed_version`/`installed_date_ms` from the release and `previous_version` from what was installed before.
 7. `recover_leftovers` runs before each install and on refresh. After a crash it deletes staging folders and either deletes each `-old` backup (if the replacement is in place) or restores it.
 8. Update All installs each add-on in turn. One failure doesn't stop the rest, except a locked AddOns folder, which skips the remaining add-ons.
-9. Check for missing dependencies (new `DependsOn` not satisfied by any provider, embedded or standalone) and offer to track/install them (`source='dependency'`).
+9. Dependency check, comparing the dependency graph before and after (`Operations._dependency_check`):
+   - **Missing**: a required dependency of the installed add-on, or of any add-on it broke, with no manifest of that name at all. The window offers to install the ESOUI add-on that provides it (`source='dependency'`). The provider is the catalog entry that installs a folder of that name, preferring libraries, then single-folder downloads, then the most downloaded.
+   - **Broken**: another add-on's dependency was satisfied before and isn't now, e.g. an update dropped or downgraded a bundled library copy. Reported as a warning, and offered for install if missing.
+   - **Too old**: a provider exists but its `AddOnVersion` is below `DependsOn: Name>=N`. Warning only (the regular update flow fixes it).
+   - A missing library that isn't on ESOUI is a warning.
 
-Before step 3 of an update, if the new version drops or downgrades an embedded library that other add-ons rely on, warn as in Uninstall step 1.
+This check runs *after* the install rather than before: the dependency information lives in the manifests inside the zip, and the fix (install the standalone library) is the same either way.
+
+A banner above the table shows libraries that installed add-ons need but that aren't installed anywhere (only those found on ESOUI), with **Install Libraries…**. Optional dependencies are never reported.
 
 ### Uninstall
 
-1. Check for add-ons that only work because of libraries embedded in this one (see "Embedded libraries"). If there are any, warn and offer to install the standalone library first.
+1. Before confirming, compute which remaining add-ons would lose a required dependency (`deps.broken_by_removal`) and list them in the confirmation ("TraitBuddy needs LibExtendedJournal (bundled in CharacterKnowledge)"). If they relied only on copies embedded in the add-ons being removed, offer **Install Library, Then Uninstall**: the standalone library is installed first, and if that fails nothing is uninstalled. If they rely on a standalone library being removed, just warn.
 2. Remove the add-on's owned folders (only names recorded in `installed_dir` for that UID, validated, inside AddOns). Like install, everything is renamed aside first, so a locked file leaves AddOns untouched instead of half-deleted. The add-on stays in the list as **Not installed**, with its archive, so it can be reinstalled or rolled back; **Remove from List** stops tracking it and deletes its archived zips. Unmanaged folders can be uninstalled directly.
-3. Compute standalone libraries that are now orphaned: libraries this add-on depended on that no remaining manifest depends on. Offer to remove them too.
+3. Compute standalone libraries that are now orphaned (`deps.orphaned_libraries`): libraries the removed add-ons required that no remaining manifest requires (optional dependencies ignored on both sides), transitively (a library used only by an orphaned library is orphaned too). They're re-checked against the AddOns folder after the removal, then offered: "No remaining add-on uses these libraries… Uninstall them too?". A tracked library is offered only if all of its folders are orphaned. Embedded copies are never offered; they go with their parent folder.
 4. Never touch `SavedVariables`, `AddOnSettings.txt`, or anything outside the AddOns folder.
 
 ### Undo
 
-Enabled only when an archived zip of an older version exists.
+Enabled only when an archived zip of an older, non-denylisted release exists (`repo.undo_target`: the newest archive with `date_ms < installed_date_ms`). The tooltip and confirmation show the version it will reinstall.
 
-1. Add `(uid, installed_version)` to `denylist`.
-2. Install the most recent archived older version (same clean-replace flow).
-3. Keep the denylisted zip until retention removes it.
+1. Verify the archived zip's MD5 (refuse if it is missing or damaged; nothing changes).
+2. Install it (same clean-replace flow, without a network connection).
+3. Add the installed release to `denylist`, using the version string as ESOUI spells it (from the archive or catalog), since that is what update detection compares. The row shows **Rolled back** until a newer release appears; Update All skips it.
+4. Retention drops denylisted zips first, so the kept versions stay useful for another Undo. Undoing again goes one release further back.
+5. Installing a release on purpose (e.g. reinstalling after an uninstall) removes that version from the denylist. Installing a newer release keeps older denylist entries, so a later Undo still skips them.
 
 ### Search
 
@@ -268,7 +301,7 @@ The threats: a hostile or compromised feed/API/CDN, malformed RSS, malicious zip
 
 - **Network**: HTTPS only. Host allowlist (`api.mmoui.com`, `cdn.esoui.com`, `www.esoui.com`, `cdn-eso.mmoui.com`, TTC hosts). Every redirect hop is re-checked against the allowlist. Timeouts. Response size caps (JSON/RSS small, zips larger).
 - **Integrity**: verify MD5 from `filedetails` for every add-on zip before extraction. (MD5 only catches corruption, not tampering; we rely on TLS for authenticity.)
-- **RSS**: parse with `defusedxml` (no entities/DTDs). Accept only links matching `^https://www\.esoui\.com/downloads/info(\d+)-[\w.-]+\.html$`. Look the UID up in the catalog and ignore the feed's text.
+- **RSS**: parse with `defusedxml` (entity declarations and external references are refused, so entity expansion and XXE fail). 2 MB cap. Accept only `esoui.com` add-on page links (`/downloads/info{UID}-….html` or `/downloads/fileinfo.php?id={UID}`). The link is never fetched: the UID is looked up in the catalog, and the feed's text is ignored.
 - **API fields**: validate types. Folder names (`UIDir`, zip top-level entries, scanned dirs) must pass `paths.is_safe_dir_name`. Real add-ons use `' ! & +` and spaces, so instead of allowlisting characters it rejects path separators, control characters, characters Windows forbids (`<>:"/\|?*`), a leading `.` or space, a trailing `.` or space, Windows device names, and `SavedVariables`.
 - **Zip extraction (`safezip`)**:
   - reject absolute paths, drive letters, `..` components, backslash tricks (normalize `\` to `/` first), NUL bytes

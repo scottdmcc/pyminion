@@ -4,8 +4,9 @@ import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
 
+from pyminion.core.deps import MissingLibrary, find_missing
 from pyminion.core.updates import Status, tracked_status
-from pyminion.db.repo import load_catalog
+from pyminion.db.repo import dir_display_names, load_catalog, load_dep_graph
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,8 @@ class AddonRow:
     is_library: bool
     info_url: str = ""
     mode: str = ""  # tracked mode: 'install' | 'download_only' | 'watch'; "" for folders
+    undo_version: str = ""  # archived version Undo would reinstall; "" = Undo unavailable
+    has_archive: bool = False  # at least one download is saved
 
 
 def load_addon_rows(conn: sqlite3.Connection) -> list[AddonRow]:
@@ -36,12 +39,27 @@ def load_addon_rows(conn: sqlite3.Connection) -> list[AddonRow]:
     }
     denylist = {(row["uid"], row["version"]) for row in conn.execute("SELECT * FROM denylist")}
     pending = {row[0] for row in conn.execute("SELECT DISTINCT dir_name FROM match_candidate")}
+    archives: dict[int, list[sqlite3.Row]] = defaultdict(list)
+    for row in conn.execute("SELECT uid, version, date_ms FROM archive ORDER BY date_ms DESC"):
+        archives[row["uid"]].append(row)
 
     rows = []
     for t in conn.execute("SELECT * FROM tracked"):
         entry = catalog.get(t["uid"])
         dirs = tuple(owned.get(t["uid"], ()))
         local = providers.get(dirs[0]) if dirs else None
+        saved = archives.get(t["uid"], [])
+        undo_to = next(
+            (
+                a
+                for a in saved
+                if dirs
+                and t["installed_date_ms"] is not None
+                and a["date_ms"] < t["installed_date_ms"]
+                and (t["uid"], a["version"]) not in denylist
+            ),
+            None,
+        )
         rows.append(
             AddonRow(
                 uid=t["uid"],
@@ -55,6 +73,9 @@ def load_addon_rows(conn: sqlite3.Connection) -> list[AddonRow]:
                     installed_date_ms=t["installed_date_ms"],
                     latest=entry,
                     latest_denylisted=entry is not None and (entry.uid, entry.version) in denylist,
+                    mode=t["mode"],
+                    latest_archived=entry is not None
+                    and any(a["version"] == entry.version for a in saved),
                 ),
                 installed=bool(dirs),
                 dirs=dirs or (entry.dirs if entry else ()),
@@ -62,6 +83,8 @@ def load_addon_rows(conn: sqlite3.Connection) -> list[AddonRow]:
                 or any(providers[d]["is_library"] for d in dirs if d in providers),
                 info_url=entry.info_url if entry else "",
                 mode=t["mode"],
+                undo_version=undo_to["version"] if undo_to else "",
+                has_archive=bool(saved),
             )
         )
     for dir_name in owned.get(None, ()):
@@ -80,3 +103,8 @@ def load_addon_rows(conn: sqlite3.Connection) -> list[AddonRow]:
             )
         )
     return rows
+
+
+def missing_libraries(conn: sqlite3.Connection) -> list[MissingLibrary]:
+    """Libraries that installed add-ons require but that aren't installed anywhere."""
+    return find_missing(load_dep_graph(conn), load_catalog(conn).values(), dir_display_names(conn))

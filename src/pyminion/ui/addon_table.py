@@ -29,6 +29,7 @@ class Column(IntEnum):
     LATEST = 3
     AUTHOR = 4
     TYPE = 5
+    MODE = 6
 
 
 _HEADERS = {
@@ -38,13 +39,19 @@ _HEADERS = {
     Column.LATEST: "Latest",
     Column.AUTHOR: "Author",
     Column.TYPE: "Type",
+    Column.MODE: "Mode",
 }
+
+MODE_LABELS = {"install": "Install updates", "download_only": "Download only", "watch": "Watch"}
 
 # Mid-tone colors that stay readable on both light and dark backgrounds.
 STATUS_COLORS = {
     Status.UPDATE_AVAILABLE: "#e69500",
     Status.VERSION_DIFFERS: "#c9a227",
+    Status.NOT_DOWNLOADED: "#d08c2b",
     Status.UP_TO_DATE: "#3ba55c",
+    Status.ROLLED_BACK: "#b5651d",
+    Status.DOWNLOADED: "#2a9d8f",
     Status.NOT_INSTALLED: "#8e8e8e",
     Status.NOT_ON_ESOUI: "#d9534f",
     Status.NEEDS_MATCH: "#9b59b6",
@@ -130,12 +137,18 @@ def _display(row: AddonRow, column: Column) -> str:
             return row.author
         case Column.TYPE:
             return "Library" if row.is_library else "Add-on"
+        case Column.MODE:  # blank for the default, so the exceptions stand out
+            return "" if row.mode == "install" else MODE_LABELS.get(row.mode, "")
 
 
 def _tooltip(row: AddonRow) -> str:
     lines = [row.name]
     if row.dirs:
         lines.append("Folders: " + ", ".join(row.dirs))
+    if row.status is Status.ROLLED_BACK:
+        lines.append(f"Version {row.latest_version} was undone; the next release will be offered")
+    if row.undo_version:
+        lines.append(f"Undo would reinstall version {row.undo_version}")
     if row.info_url:
         lines.append("Double-click to open the ESOUI page")
     return "\n".join(lines)

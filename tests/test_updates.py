@@ -21,6 +21,13 @@ def test_statuses() -> None:
     assert status(installed_date_ms=None) is Status.UPDATE_AVAILABLE  # 1.0 < 2.0
     assert status(installed_date_ms=None, installed_version="") is Status.VERSION_DIFFERS
     assert status(installed_date_ms=None, installed_version="3.0") is Status.VERSION_DIFFERS
-    assert status(latest_denylisted=True) is Status.UP_TO_DATE
+    assert status(latest_denylisted=True) is Status.ROLLED_BACK
     assert status(installed=False) is Status.NOT_INSTALLED
     assert status(latest=None) is Status.NOT_ON_ESOUI
+
+
+def test_download_only_statuses() -> None:
+    assert status(mode="download_only") is Status.NOT_DOWNLOADED
+    assert status(mode="download_only", latest_archived=True) is Status.DOWNLOADED
+    assert status(mode="download_only", installed=False) is Status.NOT_DOWNLOADED
+    assert status(mode="watch") is Status.UPDATE_AVAILABLE

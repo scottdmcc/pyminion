@@ -8,7 +8,7 @@ from conftest import addon_zip, catalog_json, write_addon
 
 from pyminion.core.installer import AddonsLockedError
 from pyminion.core.inventory import load_addon_rows
-from pyminion.core.operations import FolderConflictError, OperationError, Operations
+from pyminion.core.operations import FolderConflictError, OperationError, Operations, Target
 from pyminion.core.refresh import refresh
 from pyminion.core.updates import Status
 from pyminion.db.connection import connect, migrate
@@ -22,10 +22,15 @@ class FakeEsoui:
         self.tmp = tmp_path
         self.releases: dict[int, dict] = {}  # uid -> {name, version, date, zip, dirs, md5}
         self.downloads = 0
+        self.rss: bytes | None = None
 
     def release(self, uid: int, name: str, version: str, date: int, folders: list[str], **kw):
         zip_path = self.tmp / f"src-{uid}-{version}.zip"
-        if len(folders) == 1:
+        if "files" in kw:
+            from conftest import make_zip
+
+            make_zip(zip_path, kw["files"])
+        elif len(folders) == 1:
             addon_zip(zip_path, folders[0], version, kw.get("extra"))
         else:
             from conftest import make_zip
@@ -40,6 +45,7 @@ class FakeEsoui:
             "version": version,
             "date": date,
             "dirs": kw.get("dirs", folders),
+            "cat": kw.get("cat", 1),
             "data": data,
             "md5": kw.get("md5", hashlib.md5(data, usedforsecurity=False).hexdigest()),
         }
@@ -57,6 +63,7 @@ class FakeEsoui:
                             "version": r["version"],
                             "date": r["date"],
                             "dirs": r["dirs"],
+                            "cat": r["cat"],
                         }
                         for u, r in self.releases.items()
                     )
@@ -80,6 +87,8 @@ class FakeEsoui:
                     ]
                 ).encode(),
             )
+        if path.endswith("rss.php") and self.rss is not None:
+            return httpx.Response(200, content=self.rss)
         if path.endswith("getfile.php"):
             self.downloads += 1
             return httpx.Response(200, content=self.releases[int(request.url.params["id"])]["data"])
@@ -105,10 +114,21 @@ class Env:
     def ops(self) -> Operations:
         return Operations(self.db, self.settings, client_factory=self.esoui.client)
 
-    def refresh(self):
+    def refresh(self, rss_url: str = ""):
         return refresh(
-            self.db, self.addons, self.db.parent / "cache.json", client_factory=self.esoui.client
+            self.db,
+            self.addons,
+            self.db.parent / "cache.json",
+            client_factory=self.esoui.client,
+            rss_url=rss_url,
         )
+
+    def query(self, sql: str, *args):
+        conn = connect(self.db)
+        try:
+            return [tuple(r) for r in conn.execute(sql, args)]
+        finally:
+            conn.close()
 
     def rows(self):
         conn = connect(self.db)
@@ -278,3 +298,226 @@ def test_missing_addons_dir(env: Env) -> None:
     env.addons.rmdir()
     with pytest.raises(OperationError, match="not found"):
         env.ops().install(1)
+
+
+def manifest(name: str, version: str = "1.0", **fields: str) -> str:
+    lines = [f"## Title: {name}", f"## Version: {version}"]
+    lines += [f"## {key}: {value}" for key, value in fields.items()]
+    return "\n".join([*lines, f"{name}.lua", ""])
+
+
+# --- undo -----------------------------------------------------------------------------------------
+
+
+def install_versions(env: Env, *versions: str) -> None:
+    ops = env.ops()
+    for i, version in enumerate(versions):
+        env.esoui.release(1, "Foo", version, 1000 * (i + 1), ["Foo"])
+        env.refresh()
+        ops.install(1)
+
+
+def test_undo_reinstalls_previous_and_denylists(env: Env) -> None:
+    install_versions(env, "1.0", "2.0")
+    assert env.rows()["Foo"].undo_version == "1.0"
+
+    outcome = env.ops().undo(1)
+    assert "Rolled Foo back to 1.0" in outcome.message
+    assert "## Version: 1.0" in (env.addons / "Foo" / "Foo.txt").read_text()
+    row = env.rows()["Foo"]
+    assert (row.installed_version, row.status) == ("1.0", Status.ROLLED_BACK)
+    assert row.undo_version == ""  # nothing older than 1.0 is saved
+    assert env.query("SELECT uid, version FROM denylist") == [(1, "2.0")]
+    assert env.archives() == ["1/1000/Foo-1.0.zip", "1/2000/Foo-2.0.zip"]  # bad zip kept
+    env.refresh()
+    assert env.rows()["Foo"].status is Status.ROLLED_BACK  # survives a rescan
+
+    # A newer release is offered again. Undo from it skips the denylisted 2.0, and retention
+    # (keep 2) drops the denylisted zip first.
+    env.esoui.release(1, "Foo", "3.0", 3000, ["Foo"])
+    env.refresh()
+    assert env.rows()["Foo"].status is Status.UPDATE_AVAILABLE
+    env.ops().install(1)
+    assert env.rows()["Foo"].undo_version == "1.0"
+    assert env.archives() == ["1/1000/Foo-1.0.zip", "1/3000/Foo-3.0.zip"]
+
+
+def test_undo_twice_skips_denylisted(env: Env) -> None:
+    env.settings = Settings(
+        addons_dir=env.addons, archive_dir=env.settings.archive_dir, versions_to_keep=5
+    )
+    install_versions(env, "1.0", "2.0", "3.0")
+    env.ops().undo(1)  # 3.0 -> 2.0
+    env.ops().undo(1)  # 2.0 -> 1.0
+    assert env.rows()["Foo"].installed_version == "1.0"
+    assert sorted(env.query("SELECT version FROM denylist")) == [("2.0",), ("3.0",)]
+
+
+def test_undo_unavailable(env: Env) -> None:
+    install_versions(env, "1.0")
+    assert env.rows()["Foo"].undo_version == ""
+    with pytest.raises(OperationError, match="No earlier version"):
+        env.ops().undo(1)
+
+
+def test_undo_refuses_damaged_archive(env: Env) -> None:
+    install_versions(env, "1.0", "2.0")
+    (env.settings.archive_dir / "1/1000/Foo-1.0.zip").write_bytes(b"corrupt")
+    with pytest.raises(OperationError, match="missing or damaged"):
+        env.ops().undo(1)
+    assert "## Version: 2.0" in (env.addons / "Foo" / "Foo.txt").read_text()
+    assert env.query("SELECT * FROM denylist") == []
+
+
+# --- modes ----------------------------------------------------------------------------------------
+
+
+def test_download_only(env: Env) -> None:
+    env.esoui.release(1, "Foo", "1.0", 1000, ["Foo"])
+    env.refresh()
+    conn = connect(env.db)
+    conn.execute("INSERT INTO tracked (uid, mode, source) VALUES (1, 'download_only', 'search')")
+    conn.commit()
+    conn.close()
+    assert env.rows()["Foo"].status is Status.NOT_DOWNLOADED
+
+    env.addons.rmdir()  # downloading doesn't need the AddOns folder
+    outcomes = env.ops().download_many([1])
+    assert outcomes[0].ok
+    assert env.archives() == ["1/1000/Foo-1.0.zip"]
+    assert env.rows()["Foo"].status is Status.DOWNLOADED
+
+    env.esoui.release(1, "Foo", "2.0", 2000, ["Foo"])
+    env.refresh()
+    assert env.rows()["Foo"].status is Status.NOT_DOWNLOADED
+
+
+# --- favorites feed -------------------------------------------------------------------------------
+
+RSS_URL = "https://www.esoui.com/downloads/rss.php?u=1"
+
+
+def rss(*uids: int) -> bytes:
+    items = "".join(
+        f"<item><link>https://www.esoui.com/downloads/info{u}-X.html</link></item>" for u in uids
+    )
+    return f"<rss><channel>{items}</channel></rss>".encode()
+
+
+def test_rss_import_once(env: Env) -> None:
+    write_addon(env.addons, "Foo", Version="1.0")
+    env.esoui.release(1, "Foo", "1.0", 1000, ["Foo"])
+    env.esoui.release(2, "Bar", "1.0", 1000, ["Bar"])
+    env.esoui.rss = rss(1, 2, 99)  # 99 isn't in the catalog
+    report = env.refresh(RSS_URL)
+    assert (report.favorites_added, report.rss_error) == (1, None)  # Foo was already installed
+    rows = env.rows()
+    assert rows["Bar"].status is Status.NOT_INSTALLED  # tracked, not installed automatically
+
+    env.ops().remove_from_list(2)
+    assert env.refresh(RSS_URL).favorites_added == 0
+    assert "Bar" not in env.rows()  # removing it from the list sticks
+
+
+def test_rss_error_doesnt_stop_refresh(env: Env) -> None:
+    env.esoui.release(1, "Foo", "1.0", 1000, ["Foo"])
+    env.esoui.rss = b"<html>oops"
+    report = env.refresh(RSS_URL)
+    assert report.rss_error and report.catalog_size == 1
+
+
+# --- dependencies ---------------------------------------------------------------------------------
+
+
+def test_install_reports_missing_library(env: Env) -> None:
+    env.esoui.release(
+        1, "Foo", "1.0", 1000, ["Foo"], files={"Foo/Foo.txt": manifest("Foo", DependsOn="LibA")}
+    )
+    env.esoui.release(2, "LibA", "1.0", 1000, ["LibA"], cat=53)
+    env.refresh()
+    outcome = env.ops().install(1)
+    assert [(m.name, m.entry.uid, m.needed_by) for m in outcome.missing] == [("LibA", 2, ("Foo",))]
+    env.ops().update_many([2], source="dependency")
+    assert env.query("SELECT source FROM tracked WHERE uid = 2") == [("dependency",)]
+
+
+def test_update_warns_when_bundled_library_dropped(env: Env) -> None:
+    write_addon(env.addons, "Other", DependsOn="LibB")
+    bundled = {
+        "Big/Big.txt": manifest("Big"),
+        "Big/Libs/LibB/LibB.txt": manifest("LibB", IsLibrary="true"),
+    }
+    env.esoui.release(1, "Big", "1.0", 1000, ["Big"], files=bundled)
+    env.esoui.release(2, "LibB", "1.0", 1000, ["LibB"], cat=53)
+    env.refresh()
+    env.ops().install(1)
+    env.esoui.release(1, "Big", "2.0", 2000, ["Big"], files={"Big/Big.txt": manifest("Big", "2")})
+    env.refresh()
+    outcome = env.ops().install(1)
+    assert any("Other needs LibB, which is no longer installed" in w for w in outcome.warnings)
+    assert [m.entry.uid for m in outcome.missing] == [2]
+
+
+def test_uninstall_offers_orphaned_libraries(env: Env) -> None:
+    env.esoui.release(
+        1, "Foo", "1.0", 1000, ["Foo"], files={"Foo/Foo.txt": manifest("Foo", DependsOn="LibA")}
+    )
+    env.esoui.release(
+        2,
+        "LibA",
+        "1.0",
+        1000,
+        ["LibA"],
+        cat=53,
+        files={"LibA/LibA.txt": manifest("LibA", DependsOn="LibC")},
+    )
+    write_addon(env.addons, "LibC", IsLibrary="true")  # unmanaged, used only by LibA
+    write_addon(env.addons, "LibShared", IsLibrary="true")
+    write_addon(env.addons, "Keeper", DependsOn="LibShared")
+    env.refresh()
+    ops = env.ops()
+    ops.install(1)
+    ops.install(2)
+
+    report = ops.uninstall_many([Target(1, "Foo", ("Foo",))])
+    assert [o.ok for o in report.outcomes] == [True]
+    assert [(t.uid, t.dirs) for t in report.orphans] == [(2, ("LibA",)), (None, ("LibC",))]
+    second = ops.uninstall_many(report.orphans)
+    assert all(o.ok for o in second.outcomes) and second.orphans == []
+    assert sorted(p.name for p in env.addons.iterdir()) == ["Keeper", "LibShared"]
+
+
+def test_uninstall_installs_standalone_library_first(env: Env) -> None:
+    bundled = {
+        "CharacterKnowledge/CharacterKnowledge.txt": manifest("CharacterKnowledge"),
+        "CharacterKnowledge/Libs/LibEJ/LibEJ.txt": manifest("LibEJ", AddOnVersion="5"),
+    }
+    env.esoui.release(1, "CharacterKnowledge", "1.0", 1000, ["CharacterKnowledge"], files=bundled)
+    env.esoui.release(
+        2,
+        "LibEJ",
+        "1.0",
+        1000,
+        ["LibEJ"],
+        cat=53,
+        files={"LibEJ/LibEJ.txt": manifest("LibEJ", AddOnVersion="5")},
+    )
+    write_addon(env.addons, "TraitBuddy", DependsOn="LibEJ>=5")
+    env.refresh()
+    ops = env.ops()
+    ops.install(1)
+
+    report = ops.uninstall_many([Target(1, "CharacterKnowledge", ())], install_first=[2])
+    assert [o.ok for o in report.outcomes] == [True, True]
+    assert (env.addons / "LibEJ").is_dir() and not (env.addons / "CharacterKnowledge").exists()
+    assert report.orphans == []  # TraitBuddy uses the standalone copy
+
+
+def test_uninstall_skipped_when_library_install_fails(env: Env) -> None:
+    env.esoui.release(1, "Foo", "1.0", 1000, ["Foo"])
+    env.esoui.release(2, "LibA", "1.0", 1000, ["LibA"], md5="0" * 32)
+    env.refresh()
+    env.ops().install(1)
+    report = env.ops().uninstall_many([Target(1, "Foo", ())], install_first=[2])
+    assert [o.ok for o in report.outcomes] == [False, False]
+    assert (env.addons / "Foo").is_dir()

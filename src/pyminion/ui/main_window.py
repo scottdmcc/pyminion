@@ -8,8 +8,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from PySide6.QtCore import QPoint, Qt, QUrl
-from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
+from PySide6.QtCore import QItemSelection, QItemSelectionModel, QPoint, Qt, QUrl
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -29,23 +29,34 @@ from PySide6.QtWidgets import (
 )
 
 from pyminion import __version__
-from pyminion.core.installer import AddonsLockedError, InstallError
-from pyminion.core.inventory import AddonRow, load_addon_rows
-from pyminion.core.operations import FolderConflictError, OperationError, Operations, Outcome
+from pyminion.core.deps import MissingLibrary, broken_by_removal, catalog_provider
+from pyminion.core.installer import AddonsLockedError
+from pyminion.core.inventory import AddonRow, load_addon_rows, missing_libraries
+from pyminion.core.operations import (
+    FolderConflictError,
+    Operations,
+    Outcome,
+    Target,
+    UninstallReport,
+)
 from pyminion.core.refresh import RefreshReport, refresh
 from pyminion.core.updates import Status
 from pyminion.db.repo import (
     META_SETUP_COMPLETE,
+    dir_display_names,
     load_catalog,
+    load_dep_graph,
     pending_matches,
     resolve_match,
     set_meta,
+    set_mode,
     sync_installed_versions,
 )
 from pyminion.net.http import is_allowed_url, make_client
 from pyminion.paths import catalog_cache_path
 from pyminion.settings import SettingsStore
 from pyminion.ui.addon_table import (
+    MODE_LABELS,
     ROW_ROLE,
     UPDATE_STATUSES,
     AddonFilterProxy,
@@ -84,8 +95,35 @@ def can_remove_from_list(row: AddonRow) -> bool:
     return row.uid is not None and not row.installed
 
 
+def can_undo(row: AddonRow) -> bool:
+    return bool(row.undo_version)
+
+
 def _plural(count: int, word: str) -> str:
     return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def _bullets(lines: list[str], limit: int = 12) -> str:
+    shown = [f"• {line}" for line in lines[:limit]]
+    if len(lines) > limit:
+        shown.append(f"…and {len(lines) - limit} more")
+    return "\n".join(shown)
+
+
+def _row_key(row: AddonRow) -> tuple[int | None, str]:
+    return (row.uid, "" if row.uid is not None else row.dirs[0])
+
+
+def ask_choice(parent: QWidget, title: str, text: str, choices: list[str]) -> int | None:
+    """A warning box with `choices` plus Cancel. Returns the chosen index, None for Cancel."""
+    box = QMessageBox(QMessageBox.Icon.Warning, title, text, parent=parent)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    buttons = [box.addButton(label, QMessageBox.ButtonRole.AcceptRole) for label in choices]
+    box.setDefaultButton(buttons[0])
+    box.addButton(QMessageBox.StandardButton.Cancel)
+    box.exec()
+    clicked = box.clickedButton()
+    return buttons.index(clicked) if clicked in buttons else None
 
 
 class MainWindow(QMainWindow):
@@ -146,6 +184,35 @@ class MainWindow(QMainWindow):
         self.remove_action.setToolTip("Stop tracking the selected add-ons that aren't installed")
         self.remove_action.triggered.connect(self.remove_selected_from_list)
 
+        self.undo_action = QAction("Und&o Update…", self)
+        self.undo_action.setToolTip(
+            "Reinstall the previous saved version and skip the current one until a newer release"
+        )
+        self.undo_action.triggered.connect(self.undo_selected)
+
+        self.mode_menu = QMenu("&Mode", self)
+        self.mode_menu.setToolTip("What PyMinion does when an update comes out")
+        self._mode_group = QActionGroup(self)
+        self._mode_group.setExclusionPolicy(QActionGroup.ExclusionPolicy.ExclusiveOptional)
+        self.mode_actions: dict[str, QAction] = {}
+        mode_tips = {
+            "install": "Offer updates to install (Update / Update All)",
+            "download_only": "Download updates to the Downloads folder, but don't install them",
+            "watch": "Only show when an update is available",
+        }
+        for mode, label in MODE_LABELS.items():
+            action = QAction(label, self, checkable=True)
+            action.setToolTip(mode_tips[mode])
+            action.triggered.connect(lambda _checked, m=mode: self.set_selected_mode(m))
+            self._mode_group.addAction(action)
+            self.mode_menu.addAction(action)
+            self.mode_actions[mode] = action
+        self.mode_menu.setToolTipsVisible(True)
+
+        self.show_downloads_action = QAction("Show &Downloaded Files", self)
+        self.show_downloads_action.setToolTip("Open the folder with this add-on's saved zips")
+        self.show_downloads_action.triggered.connect(self.show_downloads)
+
         self.settings_action = QAction("&Settings…", self)
         self.settings_action.setMenuRole(QAction.MenuRole.PreferencesRole)  # macOS: app menu
         self.settings_action.setShortcut(QKeySequence.StandardKey.Preferences)
@@ -171,10 +238,14 @@ class MainWindow(QMainWindow):
         for action in (
             self.update_action,
             self.update_all_action,
+            self.undo_action,
             self.uninstall_action,
             self.remove_action,
         ):
             addon_menu.addAction(action)
+        addon_menu.addSeparator()
+        addon_menu.addMenu(self.mode_menu)
+        addon_menu.addAction(self.show_downloads_action)
         self.menuBar().addMenu("&Help").addAction(self.about_action)
 
     def _build_toolbar(self) -> None:
@@ -184,6 +255,7 @@ class MainWindow(QMainWindow):
         toolbar.addSeparator()
         toolbar.addAction(self.update_action)
         toolbar.addAction(self.update_all_action)
+        toolbar.addAction(self.undo_action)
         toolbar.addAction(self.uninstall_action)
         toolbar.addSeparator()
         self.filter_edit = QLineEdit()
@@ -208,6 +280,18 @@ class MainWindow(QMainWindow):
         banner_layout.addWidget(review)
         self.match_banner.hide()
 
+        self.deps_banner = QFrame()
+        self.deps_banner.setFrameShape(QFrame.Shape.StyledPanel)
+        self.deps_banner_label = QLabel()
+        self.deps_banner_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.deps_banner_label.setWordWrap(True)
+        install_libs = QPushButton("Install Libraries…")
+        install_libs.clicked.connect(self.install_missing_libraries)
+        deps_layout = QHBoxLayout(self.deps_banner)
+        deps_layout.addWidget(self.deps_banner_label, 1)
+        deps_layout.addWidget(install_libs)
+        self.deps_banner.hide()
+
         self.table = QTableView()
         self.table.setModel(self._proxy)
         self.table.setSortingEnabled(True)
@@ -229,14 +313,18 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(central)
         layout.setContentsMargins(6, 6, 6, 0)
         layout.addWidget(self.match_banner)
+        layout.addWidget(self.deps_banner)
         layout.addWidget(self.table)
         return central
 
     # --- data -----------------------------------------------------------------------------------
 
     def reload_rows(self) -> None:
+        keep_selected = {_row_key(r) for r in self.selected_rows()}
         rows = load_addon_rows(self._conn)
         self._model.set_rows(rows)
+        if keep_selected:
+            self._select(keep_selected)
         self._update_summary(rows)
         needs_match = sum(r.status is Status.NEEDS_MATCH for r in rows)
         self.match_banner.setVisible(needs_match > 0)
@@ -244,7 +332,30 @@ class MainWindow(QMainWindow):
             f"{_plural(needs_match, 'folder')} could belong to more than one ESOUI add-on. "
             "Choose the right one so PyMinion can track updates."
         )
+        self._missing = [m for m in missing_libraries(self._conn) if m.entry is not None]
+        self.deps_banner.setVisible(bool(self._missing))
+        if len(self._missing) == 1:
+            lib = self._missing[0]
+            self.deps_banner_label.setText(
+                f"{', '.join(lib.needed_by)} needs {lib.name}, which isn't installed."
+            )
+        else:
+            self.deps_banner_label.setText(
+                f"{len(self._missing)} libraries your add-ons need aren't installed: "
+                + ", ".join(m.name for m in self._missing)
+            )
         self._update_actions()
+
+    def _select(self, keys: set[tuple[int | None, str]]) -> None:
+        proxy = self.table.model()
+        selection = QItemSelection()
+        for i in range(proxy.rowCount()):
+            index = proxy.index(i, 0)
+            if _row_key(index.data(ROW_ROLE)) in keys:
+                selection.select(index, proxy.index(i, proxy.columnCount() - 1))
+        self.table.selectionModel().select(
+            selection, QItemSelectionModel.SelectionFlag.ClearAndSelect
+        )
 
     def _update_summary(self, rows: list[AddonRow]) -> None:
         counts = Counter(r.status for r in rows)
@@ -274,6 +385,13 @@ class MainWindow(QMainWindow):
         self.update_all_action.setText(f"Update &All ({updatable})" if updatable else "Update &All")
         self.uninstall_action.setEnabled(idle and any(can_uninstall(r) for r in selected))
         self.remove_action.setEnabled(idle and any(can_remove_from_list(r) for r in selected))
+        self.undo_action.setEnabled(idle and any(can_undo(r) for r in selected))
+        tracked = [r for r in selected if r.uid is not None]
+        self.mode_menu.setEnabled(idle and bool(tracked))
+        modes = {r.mode for r in tracked}
+        for mode, action in self.mode_actions.items():
+            action.setChecked(modes == {mode})
+        self.show_downloads_action.setEnabled(any(r.has_archive for r in selected))
 
     # --- background jobs ------------------------------------------------------------------------
 
@@ -327,6 +445,12 @@ class MainWindow(QMainWindow):
 
     def _show_outcomes(self, outcomes: list[Outcome], verb: str) -> None:
         self.reload_rows()
+        self._report_outcomes(outcomes, verb)
+        missing = [m for o in outcomes for m in o.missing]
+        if missing:
+            self._offer_missing(missing)
+
+    def _report_outcomes(self, outcomes: list[Outcome], verb: str) -> None:
         failures = [o for o in outcomes if not o.ok]
         warnings = [(o.name, w) for o in outcomes for w in o.warnings]
         succeeded = len(outcomes) - len(failures)
@@ -351,10 +475,16 @@ class MainWindow(QMainWindow):
     # --- refresh --------------------------------------------------------------------------------
 
     def refresh(self) -> None:
-        addons_dir = self._settings_store.load().addons_dir
+        settings = self._settings_store.load()
 
         def job(_progress: ProgressFn) -> RefreshReport:
-            return refresh(self._db_path, addons_dir, catalog_cache_path(), self._client_factory)
+            return refresh(
+                self._db_path,
+                settings.addons_dir,
+                catalog_cache_path(),
+                self._client_factory,
+                rss_url=settings.rss_url,
+            )
 
         self._start_job("Checking ESOUI for updates…", job, self._on_refresh_done)
 
@@ -374,8 +504,14 @@ class MainWindow(QMainWindow):
                 f"Could not reach ESOUI ({report.catalog_error}); using {source}."
             )
         else:
-            checked = datetime.now().strftime("%H:%M")
-            self.statusBar().showMessage(f"Checked ESOUI at {checked}.")
+            message = f"Checked ESOUI at {datetime.now().strftime('%H:%M')}."
+            if report.favorites_added:
+                added = _plural(report.favorites_added, "favorite")
+                message += f" Added {added} from your RSS feed."
+            if report.rss_error:
+                message += f" Could not read your favorites feed ({report.rss_error})."
+            self.statusBar().showMessage(message)
+        self.download_pending()
 
     # --- install / update -----------------------------------------------------------------------
 
@@ -426,37 +562,71 @@ class MainWindow(QMainWindow):
         rows = [r for r in self.selected_rows() if can_uninstall(r)]
         if not rows:
             return
-        listing = "\n".join(f"• {r.name}  ({', '.join(r.dirs)})" for r in rows)
-        answer = QMessageBox.question(
-            self,
-            "Uninstall add-ons?",
+        listing = _bullets([f"{r.name}  ({', '.join(r.dirs)})" for r in rows])
+        text = (
             f"Delete these folders from the AddOns folder?\n\n{listing}\n\n"
-            "Saved settings (SavedVariables) are not touched.",
+            "Saved settings (SavedVariables) are not touched."
         )
-        if answer != QMessageBox.StandardButton.Yes:
+        removed = {d for r in rows for d in r.dirs}
+        broken = broken_by_removal(load_dep_graph(self._conn), removed)
+        install_first: list[int] = []
+        if broken:
+            names = dir_display_names(self._conn)
+            catalog = load_catalog(self._conn).values()
+            lines: dict[str, None] = {}
+            fixes: dict[int, str] = {}
+            for b in broken:
+                who = names.get(b.requirement.top_dir, b.requirement.top_dir)
+                line = f"{who} needs {b.requirement.name}"
+                if b.embedded_only:
+                    where = sorted({names.get(p.top_dir, p.top_dir) for p in b.removed_providers})
+                    line += f" (bundled in {', '.join(where)})"
+                    entry = catalog_provider(catalog, b.requirement.name)
+                    if entry is not None and not set(entry.dirs) & removed:
+                        fixes[entry.uid] = entry.name
+                lines[line] = None
+            text += "\n\nThese add-ons need libraries that would be removed:\n" + _bullets(
+                list(lines)
+            )
+            if fixes:
+                choice = ask_choice(
+                    self,
+                    "Uninstall add-ons?",
+                    f"{text}\n\nInstall {', '.join(fixes.values())} from ESOUI first, so they "
+                    "keep working?",
+                    ["Install Library, Then Uninstall", "Uninstall Anyway"],
+                )
+                if choice is None:
+                    return
+                install_first = list(fixes) if choice == 0 else []
+            elif not self._confirm("Uninstall add-ons?", f"{text}\n\nUninstall anyway?"):
+                return
+        elif not self._confirm("Uninstall add-ons?", text):
             return
+        self._run_uninstall([Target(r.uid, r.name, r.dirs) for r in rows], install_first)
+
+    def _confirm(self, title: str, text: str) -> bool:
+        return QMessageBox.question(self, title, text) == QMessageBox.StandardButton.Yes
+
+    def _run_uninstall(self, targets: list[Target], install_first: list[int]) -> None:
         make_ops = self._operations_factory()
-
-        def job(progress: ProgressFn) -> list[Outcome]:
-            ops = make_ops(progress)
-            outcomes = []
-            for row in rows:
-                try:
-                    if row.uid is not None:
-                        outcomes.append(ops.uninstall(row.uid))
-                    else:
-                        outcomes.append(ops.uninstall_folder(row.dirs[0]))
-                except AddonsLockedError:
-                    raise
-                except (OperationError, InstallError, OSError) as exc:
-                    outcomes.append(Outcome(row.uid, row.name, False, str(exc)))
-            return outcomes
-
         self._start_job(
-            f"Uninstalling {_plural(len(rows), 'add-on')}…",
-            job,
-            lambda outcomes: self._show_outcomes(outcomes, "Uninstalled"),
+            f"Uninstalling {_plural(len(targets), 'add-on')}…",
+            lambda progress: make_ops(progress).uninstall_many(
+                targets, install_first=install_first
+            ),
+            self._on_uninstall_done,
         )
+
+    def _on_uninstall_done(self, report: UninstallReport) -> None:
+        self._show_outcomes(report.outcomes, "Uninstalled")
+        if report.orphans and self._confirm(
+            "Remove unused libraries?",
+            "No remaining add-on uses these libraries:\n\n"
+            + _bullets([t.name for t in report.orphans])
+            + "\n\nUninstall them too?",
+        ):
+            self._run_uninstall(report.orphans, [])
 
     def remove_selected_from_list(self) -> None:
         rows = [r for r in self.selected_rows() if can_remove_from_list(r)]
@@ -472,6 +642,98 @@ class MainWindow(QMainWindow):
             "Removing from the list…",
             job,
             lambda outcomes: self._show_outcomes(outcomes, "Removed"),
+        )
+
+    # --- undo -----------------------------------------------------------------------------------
+
+    def undo_selected(self) -> None:
+        rows = [r for r in self.selected_rows() if can_undo(r)]
+        if not rows:
+            return
+        listing = _bullets(
+            [f"{r.name}: {r.installed_version or '?'} → {r.undo_version}" for r in rows]
+        )
+        if not self._confirm(
+            "Undo update?",
+            f"Reinstall the previous saved version?\n\n{listing}\n\n"
+            "The current version will be skipped; PyMinion will offer the next release.",
+        ):
+            return
+        uids = [r.uid for r in rows]
+        make_ops = self._operations_factory()
+        self._start_job(
+            "Rolling back…",
+            lambda progress: make_ops(progress).undo_many(uids),
+            lambda outcomes: self._show_outcomes(outcomes, "Rolled back"),
+        )
+
+    # --- modes, downloads -----------------------------------------------------------------------
+
+    def set_selected_mode(self, mode: str) -> None:
+        rows = [r for r in self.selected_rows() if r.uid is not None]
+        if self._busy or not rows:
+            return
+        for row in rows:
+            set_mode(self._conn, row.uid, mode)
+        self.reload_rows()
+        self.download_pending()
+
+    def download_pending(self) -> bool:
+        """Download the latest release of download-only add-ons that don't have it yet."""
+        uids = [
+            r.uid
+            for r in self._model.rows()
+            if r.uid is not None and r.status is Status.NOT_DOWNLOADED
+        ]
+        if not uids:
+            return False
+        make_ops = self._operations_factory()
+        return self._start_job(
+            f"Downloading {_plural(len(uids), 'add-on')}…",
+            lambda progress: make_ops(progress).download_many(uids),
+            lambda outcomes: self._show_outcomes(outcomes, "Downloaded"),
+        )
+
+    def show_downloads(self) -> None:
+        row = next((r for r in self.selected_rows() if r.has_archive), None)
+        if row is None:
+            return
+        folder = self._settings_store.load().archive_dir / str(row.uid)
+        if folder.is_dir():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    # --- missing libraries ----------------------------------------------------------------------
+
+    def install_missing_libraries(self) -> None:
+        self._offer_missing(missing_libraries(self._conn))
+
+    def _offer_missing(self, missing: list[MissingLibrary]) -> None:
+        if self._busy:
+            return
+        merged: dict[str, MissingLibrary] = {}
+        for lib in missing:
+            key = lib.name.casefold()
+            if key in merged:
+                needed_by = tuple(dict.fromkeys(merged[key].needed_by + lib.needed_by))
+                lib = MissingLibrary(merged[key].name, needed_by, merged[key].entry or lib.entry)
+            merged[key] = lib
+        installable = [m for m in merged.values() if m.entry is not None]
+        unknown = [m.name for m in merged.values() if m.entry is None]
+        if not installable:
+            return
+        text = "These libraries are needed but not installed:\n\n" + _bullets(
+            [f"{m.entry.name} — needed by {', '.join(m.needed_by)}" for m in installable]
+        )
+        if unknown:
+            text += f"\n\nNot found on ESOUI (install these yourself): {', '.join(unknown)}"
+        if not self._confirm("Install missing libraries?", f"{text}\n\nInstall them now?"):
+            return
+        uids = list(dict.fromkeys(m.entry.uid for m in installable))
+        make_ops = self._operations_factory()
+        self._start_job(
+            f"Installing {_plural(len(uids), 'library')}…",
+            lambda progress: make_ops(progress).update_many(uids, source="dependency"),
+            lambda outcomes: self._show_outcomes(outcomes, "Installed"),
         )
 
     # --- matches --------------------------------------------------------------------------------
@@ -505,10 +767,17 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         if can_install(row):
             menu.addAction(self.update_action)
+        if can_undo(row):
+            menu.addAction(self.undo_action)
         if can_uninstall(row):
             menu.addAction(self.uninstall_action)
         if can_remove_from_list(row):
             menu.addAction(self.remove_action)
+        if row.uid is not None:
+            menu.addSeparator()
+            menu.addMenu(self.mode_menu)
+        if row.has_archive:
+            menu.addAction(self.show_downloads_action)
         if not menu.isEmpty():
             menu.addSeparator()
         open_action = menu.addAction("Open on ESOUI")

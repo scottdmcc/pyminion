@@ -6,6 +6,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from pyminion.core.deps import DepGraph, ProviderInfo, Requirement
 from pyminion.core.matcher import MatchResult, MatchStatus
 from pyminion.core.scanner import AddonFolder
 from pyminion.core.versions import versions_agree
@@ -302,42 +303,67 @@ def addon_name(conn: sqlite3.Connection, uid: int) -> str:
 
 def record_install(
     conn: sqlite3.Connection,
-    entry: CatalogEntry,
+    uid: int,
+    entry: CatalogEntry | None,
     version: str,
-    date_ms: int,
+    date_ms: int | None,
     dirs: Iterable[str],
     previous_version: str | None,
+    source: str = "search",
 ) -> None:
-    """Record that `entry` was installed by PyMinion into `dirs`. Call after save_scan so the
-    manifest version read back from disk is current."""
+    """Record that PyMinion installed release `version` of `uid` into `dirs`. Call after
+    save_scan so the manifest version read back from disk is current."""
     dirs = list(dirs)
     local_versions = {
         row["rel_path"]: row["version"]
         for row in conn.execute("SELECT rel_path, version FROM provider WHERE embedded = 0")
     }
-    manifest_version = local_versions.get(primary_dir(entry, dirs), "")
+    manifest_version = local_versions.get(primary_dir(entry, dirs), "") if dirs else ""
     with conn:
         conn.execute(
-            "INSERT OR IGNORE INTO tracked (uid, mode, source) VALUES (?, 'install', 'search')",
-            (entry.uid,),
+            "INSERT OR IGNORE INTO tracked (uid, mode, source) VALUES (?, 'install', ?)",
+            (uid, source),
         )
         if previous_version and previous_version != version:
             conn.execute(
-                "UPDATE tracked SET previous_version = ? WHERE uid = ?",
-                (previous_version, entry.uid),
+                "UPDATE tracked SET previous_version = ? WHERE uid = ?", (previous_version, uid)
             )
         conn.execute(
             "UPDATE tracked SET installed_version = ?, installed_date_ms = ?, manifest_version = ?"
             " WHERE uid = ?",
-            (version, date_ms, manifest_version, entry.uid),
+            (version, date_ms, manifest_version, uid),
         )
         for dir_name in dirs:
             conn.execute(
                 "INSERT INTO installed_dir (dir_name, uid) VALUES (?, ?) ON CONFLICT (dir_name)"
                 " DO UPDATE SET uid = excluded.uid, unmanaged_confirmed = 0",
-                (dir_name, entry.uid),
+                (dir_name, uid),
             )
             conn.execute("DELETE FROM match_candidate WHERE dir_name = ?", (dir_name,))
+
+
+def set_mode(conn: sqlite3.Connection, uid: int, mode: str) -> None:
+    with conn:
+        conn.execute("UPDATE tracked SET mode = ? WHERE uid = ?", (mode, uid))
+
+
+def import_favorites(
+    conn: sqlite3.Connection, uids: Iterable[int], catalog: dict[int, CatalogEntry]
+) -> int:
+    """Track favorites from the RSS feed that haven't been imported before. Each add-on is
+    imported once, so removing it from the list in PyMinion sticks. Returns how many were added."""
+    seen = {row[0] for row in conn.execute("SELECT uid FROM rss_seen")}
+    new = [uid for uid in dict.fromkeys(uids) if uid in catalog and uid not in seen]
+    added = 0
+    with conn:
+        for uid in new:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO tracked (uid, mode, source) VALUES (?, 'install', 'rss')",
+                (uid,),
+            )
+            added += cursor.rowcount
+            conn.execute("INSERT INTO rss_seen (uid, seen_at) VALUES (?, datetime('now'))", (uid,))
+    return added
 
 
 def remove_tracked(conn: sqlite3.Connection, uid: int) -> list[str]:
@@ -348,6 +374,109 @@ def remove_tracked(conn: sqlite3.Connection, uid: int) -> list[str]:
         conn.execute("DELETE FROM denylist WHERE uid = ?", (uid,))
         conn.execute("DELETE FROM tracked WHERE uid = ?", (uid,))
     return paths
+
+
+# --- denylist / undo ----------------------------------------------------------------------------
+
+
+def add_denylist(conn: sqlite3.Connection, uid: int, version: str) -> None:
+    with conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO denylist (uid, version, created_at)"
+            " VALUES (?, ?, datetime('now'))",
+            (uid, version),
+        )
+
+
+def remove_denylist(conn: sqlite3.Connection, uid: int, version: str) -> None:
+    with conn:
+        conn.execute("DELETE FROM denylist WHERE uid = ? AND version = ?", (uid, version))
+
+
+def undo_target(conn: sqlite3.Connection, uid: int) -> sqlite3.Row | None:
+    """The archived release Undo would reinstall: the newest one older than the installed
+    release, skipping denylisted versions. None if there isn't one (or the release date of the
+    installed version isn't known)."""
+    tracked = get_tracked(conn, uid)
+    if tracked is None or tracked["installed_date_ms"] is None or not owned_dirs(conn, uid):
+        return None
+    return conn.execute(
+        "SELECT * FROM archive a WHERE uid = ? AND date_ms < ? AND NOT EXISTS"
+        " (SELECT 1 FROM denylist d WHERE d.uid = a.uid AND d.version = a.version)"
+        " ORDER BY date_ms DESC LIMIT 1",
+        (uid, tracked["installed_date_ms"]),
+    ).fetchone()
+
+
+def installed_release_version(conn: sqlite3.Connection, uid: int) -> str | None:
+    """The ESOUI version string of the installed release (as the catalog spells it, which is
+    what the denylist is compared with)."""
+    tracked = get_tracked(conn, uid)
+    if tracked is None:
+        return None
+    date_ms = tracked["installed_date_ms"]
+    row = conn.execute(
+        "SELECT version FROM archive WHERE uid = ? AND date_ms = ?", (uid, date_ms)
+    ).fetchone()
+    if row is not None:
+        return row["version"]
+    entry = get_catalog_entry(conn, uid)
+    if entry is not None and entry.date_ms == date_ms:
+        return entry.version
+    return tracked["installed_version"]
+
+
+# --- dependencies -------------------------------------------------------------------------------
+
+
+def load_dep_graph(conn: sqlite3.Connection) -> DepGraph:
+    library_dirs = {
+        row[0]
+        for row in conn.execute(
+            "SELECT d.dir_name FROM installed_dir d JOIN catalog c ON c.uid = d.uid"
+            " WHERE c.is_library = 1"
+        )
+    }
+    providers = [
+        ProviderInfo(
+            name=row["name"],
+            addon_version=row["addon_version"],
+            top_dir=row["top_dir"],
+            embedded=bool(row["embedded"]),
+            is_library=bool(row["is_library"])
+            or (not row["embedded"] and row["top_dir"] in library_dirs),
+        )
+        for row in conn.execute(
+            "SELECT name, addon_version, top_dir, embedded, is_library FROM provider"
+        )
+    ]
+    requirements = [
+        Requirement(
+            top_dir=row["top_dir"],
+            dependent=row["name"],
+            name=row["depends_on"],
+            min_version=row["min_version"],
+            optional=bool(row["optional"]),
+        )
+        for row in conn.execute(
+            "SELECT p.top_dir, p.name, d.depends_on, d.min_version, d.optional"
+            " FROM dependency d JOIN provider p ON p.rel_path = d.provider_path"
+        )
+    ]
+    return DepGraph(providers, requirements)
+
+
+def dir_display_names(conn: sqlite3.Connection) -> dict[str, str]:
+    """Top-level folder -> the name to show for the add-on it belongs to."""
+    names = {
+        row["rel_path"]: row["title"] or row["rel_path"]
+        for row in conn.execute("SELECT rel_path, title FROM provider WHERE embedded = 0")
+    }
+    for row in conn.execute(
+        "SELECT d.dir_name, c.name FROM installed_dir d JOIN catalog c ON c.uid = d.uid"
+    ):
+        names[row["dir_name"]] = row["name"]
+    return names
 
 
 # --- archive ------------------------------------------------------------------------------------
@@ -384,9 +513,12 @@ def prune_archives(
     conn: sqlite3.Connection, uid: int, keep: int, protect_date_ms: int | None
 ) -> list[str]:
     """Drop all but the newest `keep` archives of `uid`, never the one dated `protect_date_ms`
-    (the installed version). Returns the archive paths whose files should be deleted."""
+    (the installed version). Denylisted versions are dropped first, since Undo skips them.
+    Returns the archive paths whose files should be deleted."""
     rows = conn.execute(
-        "SELECT id, path, date_ms FROM archive WHERE uid = ? ORDER BY date_ms DESC", (uid,)
+        "SELECT id, path, date_ms FROM archive a WHERE uid = ? ORDER BY EXISTS"
+        " (SELECT 1 FROM denylist d WHERE d.uid = a.uid AND d.version = a.version), date_ms DESC",
+        (uid,),
     ).fetchall()
     kept = [r for r in rows if r["date_ms"] == protect_date_ms]
     for row in rows:
