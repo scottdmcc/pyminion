@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -26,7 +27,11 @@ from pyminion.settings import (
 )
 
 _THEME_LABELS = {Theme.AUTO: "Match system", Theme.LIGHT: "Light", Theme.DARK: "Dark"}
-_REGION_LABELS = {TtcRegion.US: "North America (US)", TtcRegion.EU: "Europe (EU)"}
+_REGION_LABELS = {
+    TtcRegion.US: "North America (NA)",
+    TtcRegion.EU: "Europe (EU)",
+    TtcRegion.BOTH: "Both",
+}
 
 
 class FolderField(QWidget):
@@ -80,7 +85,16 @@ class SettingsDialog(QDialog):
 
         self.theme = _enum_combo(_THEME_LABELS, settings.theme)
         self.ttc_region = _enum_combo(_REGION_LABELS, settings.ttc_region)
-        self.ttc_region.setToolTip("Server region for the Tamriel Trade Centre price table.")
+        self.ttc_region.setToolTip(
+            "Megaserver(s) to download Tamriel Trade Centre prices for. Used when the "
+            "TamrielTradeCentre add-on is installed."
+        )
+        self.ttc_auto_update = QCheckBox("Update the price table once a day")
+        self.ttc_auto_update.setChecked(settings.ttc_auto_update)
+        self.ttc_auto_update.setToolTip(
+            "Download the latest Tamriel Trade Centre prices after a refresh, at most once a day. "
+            "File ▸ Update TTC Price Table works either way."
+        )
 
         form = QFormLayout()
         form.addRow("RSS feed URL:", self.rss_url)
@@ -88,7 +102,8 @@ class SettingsDialog(QDialog):
         form.addRow("Downloads folder:", self.archive_dir)
         form.addRow("Versions to keep:", self.versions_to_keep)
         form.addRow("Theme:", self.theme)
-        form.addRow("TTC region:", self.ttc_region)
+        form.addRow("TTC prices:", self.ttc_region)
+        form.addRow("", self.ttc_auto_update)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
@@ -109,6 +124,7 @@ class SettingsDialog(QDialog):
             # Qt stores combo data as plain str, so convert back to the enums.
             theme=Theme(self.theme.currentData()),
             ttc_region=TtcRegion(self.ttc_region.currentData()),
+            ttc_auto_update=self.ttc_auto_update.isChecked(),
         )
 
     def accept(self) -> None:

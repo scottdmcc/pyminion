@@ -23,6 +23,9 @@ class FakeEsoui:
         self.releases: dict[int, dict] = {}  # uid -> {name, version, date, zip, dirs, md5}
         self.downloads = 0
         self.rss: bytes | None = None
+        self.categories: list[dict] | None = None  # categorylist.json entries
+        self.ttc: dict[str, bytes] = {}  # region -> PriceTable.zip bytes
+        self.ttc_requests: list[str] = []
 
     def release(self, uid: int, name: str, version: str, date: int, folders: list[str], **kw):
         zip_path = self.tmp / f"src-{uid}-{version}.zip"
@@ -52,6 +55,14 @@ class FakeEsoui:
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if request.url.host.endswith(".tamrieltradecentre.com"):
+            region = request.url.host.split(".")[0]
+            self.ttc_requests.append(region)
+            if path == "/download/PriceTable" and region in self.ttc:
+                return httpx.Response(200, content=self.ttc[region])
+            return httpx.Response(404)
+        if path.endswith("categorylist.json") and self.categories is not None:
+            return httpx.Response(200, content=json.dumps(self.categories).encode())
         if path.endswith("filelist.json"):
             return httpx.Response(
                 200,
@@ -521,3 +532,12 @@ def test_uninstall_skipped_when_library_install_fails(env: Env) -> None:
     report = env.ops().uninstall_many([Target(1, "Foo", ())], install_first=[2])
     assert [o.ok for o in report.outcomes] == [False, False]
     assert (env.addons / "Foo").is_dir()
+
+
+def test_refresh_saves_categories(env: Env) -> None:
+    env.esoui.release(1, "LibA", "1.0", 1000, ["LibA"], cat=53)
+    env.refresh()  # the fake serves no category list: logged, refresh still works
+    assert env.query("SELECT COUNT(*) FROM catalog") == [(1,)]
+    env.esoui.categories = [{"UICATID": "53", "UICATTitle": "Libraries"}]
+    env.refresh()
+    assert env.query("SELECT id, title FROM category") == [(53, "Libraries")]

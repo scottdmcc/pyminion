@@ -74,3 +74,17 @@ def test_find_manifest_requires_matching_name(tmp_path: Path) -> None:
     (tmp_path / "Foo").mkdir()
     (tmp_path / "Foo" / "Other.txt").write_text("## Title: x")
     assert find_manifest(tmp_path / "Foo") is None
+
+
+def test_platform_dependencies() -> None:
+    text = (
+        "## DependsOn: LibA\n"
+        "## PCDependsOn: LibAddonMenu-2.0>=41\n"
+        "## ConsoleDependsOn: LibHarvensAddonSettings>=20108\n"
+        "## PCOptionalDependsOn: LibB\n"
+        "## ConsoleOptionalDependsOn: LibC\n"
+    )
+    manifest = parse_manifest("X", text)
+    assert [d.name for d in manifest.depends_on] == ["LibA", "LibAddonMenu-2.0"]
+    assert manifest.depends_on[1].min_version == 41
+    assert [d.name for d in manifest.optional_depends_on] == ["LibB"]

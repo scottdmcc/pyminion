@@ -22,6 +22,8 @@ FILELIST_URL = API_BASE + "filelist.json"
 FILELIST_MAX_BYTES = 32 * 1024 * 1024
 FILEDETAILS_URL = API_BASE + "filedetails/{uid}.json"
 FILEDETAILS_MAX_BYTES = 4 * 1024 * 1024
+CATEGORYLIST_URL = API_BASE + "categorylist.json"
+CATEGORYLIST_MAX_BYTES = 1024 * 1024
 
 # gameconfig.json "AddOnLibraries". Hard-coded until we fetch gameconfig.
 LIBRARY_CATEGORY_IDS = frozenset({53})
@@ -167,6 +169,33 @@ def parse_file_details(data: bytes, uid: int) -> FileDetails:
 def fetch_file_details(client: httpx.Client, uid: int) -> FileDetails:
     url = FILEDETAILS_URL.format(uid=uid)
     return parse_file_details(http.get(client, url, max_bytes=FILEDETAILS_MAX_BYTES).content, uid)
+
+
+def parse_categories(data: bytes) -> dict[int, str]:
+    """categorylist.json -> {category id: title}. Malformed entries are skipped."""
+    try:
+        raw = json.loads(data)
+    except ValueError as exc:
+        raise CatalogError(f"category list is not valid JSON: {exc}") from exc
+    if not isinstance(raw, list):
+        raise CatalogError("category list is not a JSON array")
+    categories = {}
+    for item in raw:
+        try:
+            title = _text(item["UICATTitle"])
+            if title:
+                categories[_int(item["UICATID"])] = title
+        except (KeyError, TypeError):
+            continue
+    return categories
+
+
+def fetch_categories(client: httpx.Client) -> dict[int, str]:
+    try:
+        response = http.get(client, CATEGORYLIST_URL, max_bytes=CATEGORYLIST_MAX_BYTES)
+    except (httpx.HTTPError, http.ResponseTooLargeError) as exc:
+        raise CatalogError(f"could not download the category list: {exc}") from exc
+    return parse_categories(response.content)
 
 
 @dataclass(frozen=True)

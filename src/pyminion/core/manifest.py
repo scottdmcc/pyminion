@@ -70,9 +70,11 @@ def parse_manifest(name: str, text: str) -> Manifest:
         if not match:
             continue
         key, value = match.group(1).lower(), match.group(2).strip()
-        if key == "dependson":
+        # Since Update 45 dependencies can be per platform: PCDependsOn applies to us (macOS,
+        # Windows and Linux all run the PC client); ConsoleDependsOn and friends don't.
+        if key in ("dependson", "pcdependson"):
             depends.extend(parse_dependencies(value))
-        elif key == "optionaldependson":
+        elif key in ("optionaldependson", "pcoptionaldependson"):
             optional.extend(parse_dependencies(value))
         else:
             fields.setdefault(key, value)

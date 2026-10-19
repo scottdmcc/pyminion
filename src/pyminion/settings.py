@@ -28,6 +28,12 @@ class Theme(StrEnum):
 class TtcRegion(StrEnum):
     US = "us"
     EU = "eu"
+    BOTH = "both"
+
+    @property
+    def regions(self) -> tuple[str, ...]:
+        """The price table regions to download ('us' = North America, 'eu' = Europe)."""
+        return ("us", "eu") if self is TtcRegion.BOTH else (self.value,)
 
 
 @dataclass(frozen=True)
@@ -38,6 +44,7 @@ class Settings:
     versions_to_keep: int = 3
     theme: Theme = Theme.AUTO
     ttc_region: TtcRegion = TtcRegion.US
+    ttc_auto_update: bool = True  # refresh the TTC price table daily if TTC is installed
 
     @classmethod
     def defaults(cls) -> Self:
@@ -93,6 +100,12 @@ def _decode_versions(value: Any) -> int:
     return value
 
 
+def _decode_bool(value: Any) -> bool:
+    if type(value) is not bool:
+        raise ValueError("expected true or false")
+    return value
+
+
 _DECODERS: dict[str, Callable[[Any], Any]] = {
     "addons_dir": _decode_path,
     "archive_dir": _decode_path,
@@ -100,6 +113,7 @@ _DECODERS: dict[str, Callable[[Any], Any]] = {
     "versions_to_keep": _decode_versions,
     "theme": Theme,
     "ttc_region": TtcRegion,
+    "ttc_auto_update": _decode_bool,
 }
 
 

@@ -8,6 +8,7 @@ case-insensitively.
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 
 from pyminion.net.esoui import CatalogEntry
 
@@ -44,9 +45,24 @@ class DepGraph:
         self._by_name: dict[str, list[ProviderInfo]] = defaultdict(list)
         for provider in self.providers:
             self._by_name[provider.name.casefold()].append(provider)
+        self._by_dependent: dict[tuple[str, str], list[Requirement]] = defaultdict(list)
+        for req in self.requirements:
+            self._by_dependent[(req.top_dir, req.dependent.casefold())].append(req)
 
     def providers_of(self, name: str) -> list[ProviderInfo]:
         return self._by_name.get(name.casefold(), [])
+
+    def requirements_of(self, provider: ProviderInfo) -> list[Requirement]:
+        """The dependencies declared by this manifest."""
+        return self._by_dependent.get((provider.top_dir, provider.name.casefold()), [])
+
+    def loaded(self, name: str) -> ProviderInfo | None:
+        """The copy of `name` ESO loads: the highest AddOnVersion (standalone on a tie)."""
+        return max(
+            self.providers_of(name),
+            key=lambda p: (p.addon_version or 0, not p.embedded),
+            default=None,
+        )
 
     def is_satisfied(self, req: Requirement) -> bool:
         return any(p.satisfies(req.name, req.min_version) for p in self.providers_of(req.name))
@@ -198,3 +214,123 @@ def find_missing(
         needed_by = tuple(dict.fromkeys(display_names.get(r.top_dir, r.top_dir) for r in reqs))
         result.append(MissingLibrary(name, needed_by, catalog_provider(catalog, name)))
     return result
+
+
+# --- dependency tree (informational) ------------------------------------------------------------
+
+
+class DepState(StrEnum):
+    OK = "ok"
+    TOO_OLD = "too old"
+    MISSING = "missing"
+
+
+@dataclass(frozen=True)
+class DepNode:
+    """One dependency in the tree: what's required, which copy satisfies it, and that copy's own
+    dependencies."""
+
+    requirement: Requirement
+    state: DepState
+    provider: ProviderInfo | None  # the copy ESO loads, if any is installed
+    children: tuple["DepNode", ...] = ()
+    circular: bool = False  # the provider is already further up this branch
+
+    @property
+    def problem(self) -> bool:
+        return not self.requirement.optional and self.state is not DepState.OK
+
+    def has_problem(self) -> bool:
+        return self.problem or any(child.has_problem() for child in self.children)
+
+
+def resolve(graph: DepGraph, req: Requirement) -> tuple[DepState, ProviderInfo | None]:
+    provider = graph.loaded(req.name)
+    if provider is None:
+        return DepState.MISSING, None
+    if provider.satisfies(req.name, req.min_version):
+        return DepState.OK, provider
+    return DepState.TOO_OLD, provider
+
+
+def dependency_tree(graph: DepGraph, provider: ProviderInfo, max_depth: int = 8) -> list[DepNode]:
+    """The dependencies of one manifest, each expanded into its own, required ones first."""
+
+    def build(of: ProviderInfo, seen: frozenset[str], depth: int) -> tuple[DepNode, ...]:
+        nodes = []
+        reqs = sorted(graph.requirements_of(of), key=lambda r: (r.optional, r.name.casefold()))
+        for req in reqs:
+            state, found = resolve(graph, req)
+            circular = found is not None and found.name.casefold() in seen
+            children: tuple[DepNode, ...] = ()
+            if found is not None and not circular and depth < max_depth:
+                children = build(found, seen | {found.name.casefold()}, depth + 1)
+            nodes.append(DepNode(req, state, found, children, circular))
+        return tuple(nodes)
+
+    return list(build(provider, frozenset({provider.name.casefold()}), 1))
+
+
+@dataclass(frozen=True)
+class Shadowed:
+    """A standalone library that a copy bundled in another add-on outranks or duplicates."""
+
+    standalone: ProviderInfo
+    bundled: ProviderInfo  # the newest bundled copy
+    same_version: bool  # True: a duplicate; False: the bundled copy is newer, so ESO loads it
+
+
+def shadowed_libraries(graph: DepGraph) -> list[Shadowed]:
+    """Standalone libraries with an equal or newer copy bundled elsewhere. Never acted on: the
+    standalone copy is still needed if the add-on carrying the bundled copy is removed."""
+    result = []
+    for p in graph.providers:
+        if p.embedded or not p.is_library or p.addon_version is None:
+            continue
+        bundled = [q for q in graph.providers_of(p.name) if q.embedded and q.addon_version]
+        newest = max(bundled, key=lambda q: q.addon_version or 0, default=None)
+        if newest is not None and (newest.addon_version or 0) >= p.addon_version:
+            result.append(Shadowed(p, newest, newest.addon_version == p.addon_version))
+    return sorted(result, key=lambda s: s.standalone.name.casefold())
+
+
+@dataclass(frozen=True)
+class LibraryUsage:
+    name: str
+    providers: tuple[ProviderInfo, ...]  # every installed copy, standalone first
+    loaded: ProviderInfo | None
+    required_by: tuple[Requirement, ...]
+    optional_for: tuple[Requirement, ...]
+
+    @property
+    def missing(self) -> bool:
+        return not self.providers and bool(self.required_by)
+
+
+def library_usage(graph: DepGraph) -> list[LibraryUsage]:
+    """Every installed library, plus anything another add-on requires, with what depends on it.
+    (An add-on's modules requiring the add-on itself, as HarvestMap's do, don't list it.)"""
+    names: dict[str, str] = {}
+    for p in graph.providers:
+        if p.is_library:
+            names.setdefault(p.name.casefold(), p.name)
+    for r in graph.requirements:
+        inside = any(p.top_dir == r.top_dir for p in graph.providers_of(r.name))
+        if not r.optional and not inside:
+            names.setdefault(r.name.casefold(), r.name)
+    users: dict[str, list[Requirement]] = defaultdict(list)
+    for r in graph.requirements:
+        users[r.name.casefold()].append(r)
+    result = []
+    for key, name in names.items():
+        reqs = sorted(users.get(key, []), key=lambda r: (r.top_dir.casefold(), r.dependent))
+        result.append(
+            LibraryUsage(
+                name,
+                tuple(sorted(graph.providers_of(name), key=lambda p: (p.embedded, p.top_dir))),
+                graph.loaded(name),
+                tuple(r for r in reqs if not r.optional),
+                tuple(r for r in reqs if r.optional),
+            )
+        )
+    return sorted(result, key=lambda u: u.name.casefold())

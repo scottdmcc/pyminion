@@ -1,11 +1,15 @@
 from pyminion.core.deps import (
     DepGraph,
+    DepState,
     ProviderInfo,
     Requirement,
     broken_by_removal,
     catalog_provider,
+    dependency_tree,
     find_missing,
+    library_usage,
     orphaned_libraries,
+    shadowed_libraries,
     unused_libraries,
 )
 from pyminion.net.esoui import CatalogEntry
@@ -134,3 +138,98 @@ def test_find_missing() -> None:
     assert missing[0].needed_by == ("Other", "Trait Buddy")
     assert missing[0].entry.uid == 5
     assert find_missing(graph, [], {}, only=["Something"]) == []
+
+
+# --- dependency tree ----------------------------------------------------------------------------
+
+# Seen on the dev machine: CharacterKnowledge bundles a newer LibCharacterKnowledge than the
+# standalone copy, and LibExtendedJournal, which has a dependency of its own.
+TREE = DepGraph(
+    [
+        prov("CharacterKnowledge", library=False),
+        prov("LibCharacterKnowledge", "CharacterKnowledge", 301020),
+        prov("LibCharacterKnowledge", version=301010),
+        prov("LibExtendedJournal", "CharacterKnowledge", 205031),
+        prov("TraitBuddy", library=False),
+        prov("LibAddonMenu-2.0", version=40),
+        prov("LibA", version=1),
+        prov("LibB", version=1),
+        prov("LibSame", version=5),
+        prov("LibSame", "TraitBuddy", 5),
+    ],
+    [
+        req("CharacterKnowledge", "LibAddonMenu-2.0", 41),
+        req("TraitBuddy", "LibCharacterKnowledge", 301000),
+        req("TraitBuddy", "LibA"),
+        req("TraitBuddy", "LibGone"),
+        req("TraitBuddy", "LibOptional", optional=True),
+        req("LibA", "LibB"),
+        req("LibB", "LibA"),  # a cycle
+        Requirement("CharacterKnowledge", "LibExtendedJournal", "LibAddonMenu-2.0", None, False),
+    ],
+)
+
+
+def find(graph: DepGraph, name: str, top: str | None = None) -> ProviderInfo:
+    return next(p for p in graph.providers if p.name == name and p.top_dir == (top or name))
+
+
+def test_loaded_copy_is_highest_version() -> None:
+    loaded = TREE.loaded("libcharacterknowledge")
+    assert (loaded.top_dir, loaded.embedded) == ("CharacterKnowledge", True)
+    assert TREE.loaded("LibSame").embedded is False  # a tie goes to the standalone copy
+    assert TREE.loaded("Nothing") is None
+
+
+def test_dependency_tree() -> None:
+    nodes = dependency_tree(TREE, find(TREE, "TraitBuddy"))
+    by_name = {n.requirement.name: n for n in nodes}
+    assert [n.requirement.name for n in nodes] == [
+        "LibA",
+        "LibCharacterKnowledge",
+        "LibGone",
+        "LibOptional",  # optional ones last
+    ]
+    lck = by_name["LibCharacterKnowledge"]
+    assert lck.state is DepState.OK and lck.provider.top_dir == "CharacterKnowledge"
+    assert by_name["LibGone"].state is DepState.MISSING and by_name["LibGone"].problem
+    optional = by_name["LibOptional"]
+    assert optional.state is DepState.MISSING and not optional.problem
+    lib_a = by_name["LibA"]
+    (lib_b,) = lib_a.children
+    (back_to_a,) = lib_b.children
+    assert back_to_a.circular and back_to_a.children == ()
+    assert not lib_a.has_problem()
+
+    (lam,) = dependency_tree(TREE, find(TREE, "CharacterKnowledge"))
+    assert lam.state is DepState.TOO_OLD and lam.has_problem()
+    # A bundled manifest has its own dependencies.
+    (ej,) = dependency_tree(TREE, find(TREE, "LibExtendedJournal", "CharacterKnowledge"))
+    assert ej.requirement.name == "LibAddonMenu-2.0"
+
+
+def test_shadowed_libraries() -> None:
+    shadowed = {s.standalone.name: s for s in shadowed_libraries(TREE)}
+    assert set(shadowed) == {"LibCharacterKnowledge", "LibSame"}
+    lck = shadowed["LibCharacterKnowledge"]
+    assert lck.bundled.addon_version == 301020 and not lck.same_version
+    assert shadowed["LibSame"].same_version
+
+
+def test_library_usage() -> None:
+    usage = {u.name: u for u in library_usage(TREE)}
+    assert "LibOptional" not in usage  # optional and not installed: not worth listing
+    assert usage["LibGone"].missing
+    lck = usage["LibCharacterKnowledge"]
+    assert [p.embedded for p in lck.providers] == [False, True]  # standalone first
+    assert lck.loaded.embedded
+    assert [r.top_dir for r in lck.required_by] == ["TraitBuddy"]
+    lam = usage["LibAddonMenu-2.0"]
+    assert {r.dependent for r in lam.required_by} == {"CharacterKnowledge", "LibExtendedJournal"}
+    assert not usage["LibSame"].required_by
+    # A module requiring its own add-on (HarvestMap's modules do) doesn't make it a library.
+    inside = DepGraph(
+        [prov("HarvestMap", library=False), prov("HarvestMapAD", "HarvestMap", library=False)],
+        [Requirement("HarvestMap", "HarvestMapAD", "HarvestMap", None, False)],
+    )
+    assert library_usage(inside) == []

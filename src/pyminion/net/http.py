@@ -17,6 +17,8 @@ ALLOWED_HOSTS = frozenset(
         "www.esoui.com",
         "esoui.com",
         "cdn.esoui.com",
+        "us.tamrieltradecentre.com",  # price tables (net/ttc.py)
+        "eu.tamrieltradecentre.com",
     }
 )
 MAX_REDIRECTS = 5

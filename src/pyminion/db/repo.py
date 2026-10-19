@@ -14,6 +14,8 @@ from pyminion.net.esoui import CatalogEntry
 
 META_SETUP_COMPLETE = "setup_complete"
 META_LAST_REFRESH = "last_refresh"
+META_LAST_TTC_UPDATE = "last_ttc_update"  # ISO time of the last successful price table update
+META_TTC_REGIONS = "ttc_regions"  # regions it was for, e.g. "us" or "us,eu"
 
 
 # --- meta ---------------------------------------------------------------------------------------
@@ -80,6 +82,96 @@ def _catalog_entry(row: sqlite3.Row) -> CatalogEntry:
 
 def load_catalog(conn: sqlite3.Connection) -> dict[int, CatalogEntry]:
     return {row["uid"]: _catalog_entry(row) for row in conn.execute("SELECT * FROM catalog")}
+
+
+def replace_categories(conn: sqlite3.Connection, categories: dict[int, str]) -> None:
+    with conn:
+        conn.execute("DELETE FROM category")
+        conn.executemany("INSERT INTO category (id, title) VALUES (?, ?)", categories.items())
+
+
+def load_categories(conn: sqlite3.Connection) -> dict[int, str]:
+    """Categories that have at least one add-on in the catalog, by title."""
+    rows = conn.execute(
+        "SELECT id, title FROM category WHERE id IN (SELECT category_id FROM catalog)"
+        " ORDER BY title COLLATE NOCASE"
+    )
+    return {row["id"]: row["title"] for row in rows}
+
+
+# --- search -------------------------------------------------------------------------------------
+
+SEARCH_LIMIT = 300
+_MIN_TRIGRAM = 3  # the trigram index can't match shorter terms; those use LIKE instead
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    entry: CatalogEntry
+    mode: str | None  # tracked mode, None if not in the list
+    installed: bool
+
+
+def _like(term: str) -> str:
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def search_catalog(
+    conn: sqlite3.Connection,
+    text: str,
+    *,
+    category_id: int | None = None,
+    libraries_only: bool = False,
+    hide_tracked: bool = False,
+    limit: int = SEARCH_LIMIT,
+) -> list[SearchHit]:
+    """Catalog entries whose name or author contains every word of `text` (any case), best
+    matches first: names starting with the text, then names containing every word (rather than
+    only the author matching), then the most downloaded. An empty `text` lists everything that
+    passes the filters, most downloaded first. Returns up to `limit` + 1 hits, so callers can
+    tell there are more."""
+    terms = text.split()
+    long_terms = [t for t in terms if len(t) >= _MIN_TRIGRAM]
+    short_terms = [t for t in terms if len(t) < _MIN_TRIGRAM]
+    sql = [
+        "SELECT c.*, t.mode AS t_mode,"
+        " EXISTS (SELECT 1 FROM installed_dir d WHERE d.uid = c.uid) AS t_installed"
+        " FROM catalog c"
+    ]
+    params: list[object] = []
+    if long_terms:
+        sql.append("JOIN catalog_fts ON catalog_fts.rowid = c.uid")
+    sql.append("LEFT JOIN tracked t ON t.uid = c.uid WHERE 1")
+    if long_terms:
+        # Each term is quoted, so FTS operators typed by the user are matched literally.
+        sql.append("AND catalog_fts MATCH ?")
+        params.append(" AND ".join('"' + t.replace('"', '""') + '"' for t in long_terms))
+    for term in short_terms:
+        sql.append("AND (c.name LIKE ? ESCAPE '\\' OR c.author LIKE ? ESCAPE '\\')")
+        params += [_like(term), _like(term)]
+    if category_id is not None:
+        sql.append("AND c.category_id = ?")
+        params.append(category_id)
+    if libraries_only:
+        sql.append("AND c.is_library = 1")
+    if hide_tracked:
+        sql.append("AND t.uid IS NULL")
+    # Substring matches all rank about the same, so popularity beats FTS rank here.
+    order = ["c.downloads DESC", "c.name COLLATE NOCASE"]
+    if terms:
+        in_name = " AND ".join("c.name LIKE ? ESCAPE '\\'" for _ in terms)
+        order[:0] = [
+            "CASE WHEN c.name LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END",  # starts with the text
+            f"CASE WHEN {in_name} THEN 0 ELSE 1 END",  # every word is in the name
+        ]
+        params += [_like(text.strip())[1:], *(_like(t) for t in terms)]
+    sql.append("ORDER BY " + ", ".join(order) + " LIMIT ?")
+    params.append(limit + 1)
+    return [
+        SearchHit(_catalog_entry(row), row["t_mode"], bool(row["t_installed"]))
+        for row in conn.execute(" ".join(sql), params)
+    ]
 
 
 # --- scan results -------------------------------------------------------------------------------
@@ -340,6 +432,16 @@ def record_install(
                 (dir_name, uid),
             )
             conn.execute("DELETE FROM match_candidate WHERE dir_name = ?", (dir_name,))
+
+
+def track(conn: sqlite3.Connection, uids: Iterable[int], mode: str, source: str) -> None:
+    """Add add-ons to the list with `mode`, or switch ones already there to `mode`."""
+    with conn:
+        conn.executemany(
+            "INSERT INTO tracked (uid, mode, source) VALUES (?, ?, ?)"
+            " ON CONFLICT (uid) DO UPDATE SET mode = excluded.mode",
+            [(uid, mode, source) for uid in uids],
+        )
 
 
 def set_mode(conn: sqlite3.Connection, uid: int, mode: str) -> None:

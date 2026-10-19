@@ -28,6 +28,7 @@ from pyminion.core.downloader import (
     file_md5,
 )
 from pyminion.core.installer import AddonsLockedError, InstallError, install_from_zip, remove_dirs
+from pyminion.core.pricetable import PriceTableResult, now_utc, update_price_table
 from pyminion.core.safezip import UnsafeZipError, read_contents
 from pyminion.core.scanner import scan_addons
 from pyminion.db import repo
@@ -498,6 +499,15 @@ class Operations:
             return Outcome(uid, name, True, f"Removed {name} from the list.")
         finally:
             conn.close()
+
+    def update_price_table(self, regions: tuple[str, ...]) -> PriceTableResult:
+        """Download and install the TTC price table, and remember when (see price_table_due)."""
+        with self._session() as (conn, client):
+            self._progress("Downloading the Tamriel Trade Centre price table…")
+            result = update_price_table(self._addons_dir, regions, client)
+            repo.set_meta(conn, repo.META_LAST_TTC_UPDATE, now_utc().isoformat())
+            repo.set_meta(conn, repo.META_TTC_REGIONS, ",".join(regions))
+            return result
 
     def _rescan(self, conn: sqlite3.Connection) -> None:
         repo.save_scan(conn, scan_addons(self._addons_dir))

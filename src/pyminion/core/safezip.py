@@ -127,3 +127,51 @@ def extract_zip(zip_path: Path, dest: Path) -> ZipContents:
             return contents
     except zipfile.BadZipFile as exc:
         raise UnsafeZipError(f"not a valid zip file: {exc}") from exc
+
+
+MAX_FLAT_ENTRIES = 100
+
+
+def extract_files(zip_path: Path, dest: Path, allowed: re.Pattern[str]) -> list[str]:
+    """Extract a zip of loose files (no folders), such as the TTC price table, into the existing
+    empty directory `dest`. Only entries whose whole name matches `allowed` are written; others
+    are ignored. `allowed` must only match plain file names. Returns the names written."""
+    if any(dest.iterdir()):
+        raise UnsafeZipError(f"extraction directory {dest} is not empty")
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_FLAT_ENTRIES:
+                raise UnsafeZipError(f"zip has {len(infos)} entries (limit {MAX_FLAT_ENTRIES})")
+            chosen: dict[str, zipfile.ZipInfo] = {}
+            total = 0
+            for info in infos:
+                mode = info.external_attr >> 16
+                if stat.S_ISLNK(mode) or stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR):
+                    raise UnsafeZipError(f"zip contains a link or special file: {info.filename!r}")
+                name = info.filename
+                if info.is_dir() or not allowed.fullmatch(name) or not is_safe_path_component(name):
+                    continue
+                if info.flag_bits & 0x1:
+                    raise UnsafeZipError(f"zip entry is encrypted: {name!r}")
+                if name.casefold() in (n.casefold() for n in chosen):
+                    raise UnsafeZipError(f"duplicate entry in zip: {name!r}")
+                total += info.file_size
+                if total > MAX_TOTAL_BYTES:
+                    raise UnsafeZipError("zip expands to more than the size limit")
+                if info.file_size > _RATIO_CHECK_MIN_BYTES and info.file_size > (
+                    MAX_COMPRESSION_RATIO * max(info.compress_size, 1)
+                ):
+                    raise UnsafeZipError(f"suspicious compression ratio for {name!r}")
+                chosen[name] = info
+            for name, info in chosen.items():
+                with zf.open(info) as src, open(dest / name, "xb") as dst:
+                    size = 0
+                    while chunk := src.read(_CHUNK):
+                        size += len(chunk)
+                        if size > info.file_size:
+                            raise UnsafeZipError(f"{name!r} is larger than stated")
+                        dst.write(chunk)
+            return list(chosen)
+    except zipfile.BadZipFile as exc:
+        raise UnsafeZipError(f"not a valid zip file: {exc}") from exc

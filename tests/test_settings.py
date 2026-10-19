@@ -101,3 +101,15 @@ def test_relative_paths_rejected(tmp_path: Path) -> None:
 def test_versions_out_of_range_rejected(tmp_path: Path) -> None:
     assert make(tmp_path, versions_to_keep=0).validate()
     assert make(tmp_path, versions_to_keep=21).validate()
+
+
+def test_ttc_settings_roundtrip(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    store = SettingsStore(conn)
+    store.save(make(tmp_path, ttc_region=TtcRegion.BOTH, ttc_auto_update=False))
+    loaded = store.load()
+    assert (loaded.ttc_region, loaded.ttc_auto_update) == (TtcRegion.BOTH, False)
+    assert loaded.ttc_region.regions == ("us", "eu")
+    assert TtcRegion.EU.regions == ("eu",)
+    with conn:
+        conn.execute("UPDATE setting SET value = '1' WHERE key = 'ttc_auto_update'")
+    assert store.load().ttc_auto_update is True  # not a JSON boolean: back to the default

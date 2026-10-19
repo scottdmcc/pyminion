@@ -19,6 +19,8 @@ EXPECTED_TABLES = {
     "match_candidate",
     "setting",
     "meta",
+    "rss_seen",
+    "category",
 }
 
 

@@ -1,5 +1,5 @@
-"""Refresh: download the catalog and favorites feed, scan AddOns, match new folders, sync
-installed versions."""
+"""Refresh: download the catalog, categories and favorites feed, scan AddOns, match new
+folders, sync installed versions."""
 
 import logging
 from collections.abc import Callable
@@ -15,7 +15,7 @@ from pyminion.core.scanner import scan_addons
 from pyminion.db import repo
 from pyminion.db.connection import connect
 from pyminion.net import http
-from pyminion.net.esoui import CatalogError, fetch_filelist
+from pyminion.net.esoui import CatalogError, fetch_categories, fetch_filelist
 from pyminion.net.rss import RssError, fetch_favorites
 
 log = logging.getLogger(__name__)
@@ -55,6 +55,10 @@ def refresh(
                     repo.replace_catalog(conn, fetched.entries)
             except CatalogError as exc:
                 catalog_error = str(exc)
+            try:  # only used for the search filter, so a failure is just logged
+                repo.replace_categories(conn, fetch_categories(client))
+            except CatalogError as exc:
+                log.warning("Category list failed: %s", exc)
             if rss_url:
                 try:
                     favorites = fetch_favorites(client, rss_url)

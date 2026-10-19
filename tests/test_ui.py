@@ -339,3 +339,212 @@ def test_uninstall_offers_orphans(ui, monkeypatch: pytest.MonkeyPatch) -> None:
     ui.settle()
     assert len(asked) == 2 and "LibC" in asked[1]
     assert list(env.addons.iterdir()) == []
+
+
+# --- milestone 5: search, TTC price table, dependency tree ----------------------------------------
+
+from conftest import make_zip  # noqa: E402
+
+from pyminion.db.repo import search_catalog  # noqa: E402
+from pyminion.ui.deps_dialog import PROBLEM_ROLE, DependencyDialog  # noqa: E402
+from pyminion.ui.search_dialog import SearchAction, SearchDialog  # noqa: E402
+
+
+def search_dialog(ui) -> SearchDialog:
+    def search(text, category, libraries, hide):
+        return search_catalog(
+            ui._conn, text, category_id=category, libraries_only=libraries, hide_tracked=hide
+        )
+
+    return SearchDialog(search, {53: "Libraries"}, lambda url: None, ui)
+
+
+def choose(dialog: SearchDialog, *names: str) -> None:
+    proxy = dialog.table.model()
+    for i in range(proxy.rowCount()):
+        if proxy.index(i, 0).data() in names:
+            dialog.table.selectionModel().select(
+                proxy.index(i, 0),
+                dialog.table.selectionModel().SelectionFlag.Select
+                | dialog.table.selectionModel().SelectionFlag.Rows,
+            )
+
+
+def test_search_dialog_filters(ui) -> None:
+    env = ui.env
+    env.esoui.release(1, "Foo Bar", "1.0", 1000, ["Foo"])
+    env.esoui.release(2, "LibFoo", "1.0", 1000, ["LibFoo"], cat=53)
+    ui.refresh()
+    ui.settle()
+    dialog = search_dialog(ui)
+    assert dialog.table.model().rowCount() == 2
+    assert not dialog.install_button.isEnabled()
+    dialog.query.setText("libf")
+    dialog.run_search()  # normally after a short delay
+    assert dialog.table.model().rowCount() == 1
+    dialog.query.setText("")
+    dialog.libraries_only.setChecked(True)
+    assert [dialog.table.model().index(0, 0).data()] == ["LibFoo"]
+    assert dialog.status.text() == "1 match"
+
+
+def test_search_install_and_watch(ui) -> None:
+    env = ui.env
+    env.esoui.release(1, "Foo", "1.0", 1000, ["Foo"])
+    env.esoui.release(2, "Bar", "1.0", 1000, ["Bar"])
+    env.esoui.release(3, "Baz", "1.0", 1000, ["Baz"])
+    ui.refresh()
+    ui.settle()
+
+    dialog = search_dialog(ui)
+    choose(dialog, "Foo", "Bar")
+    assert dialog.install_button.isEnabled()
+    dialog.install_button.click()
+    assert dialog.action is SearchAction.INSTALL
+    ui.add_from_search(dialog.action, dialog.chosen())
+    ui.settle()
+    assert (env.addons / "Foo").is_dir() and (env.addons / "Bar").is_dir()
+    assert "Installed 2 add-ons" in ui.statusBar().currentMessage()
+    assert {r.name for r in ui.selected_rows()} == {"Foo", "Bar"}
+
+    dialog = search_dialog(ui)
+    assert {dialog.table.model().index(i, 6).data() for i in range(3)} == {"Installed", ""}
+    choose(dialog, "Baz")
+    dialog.watch_button.click()
+    ui.add_from_search(dialog.action, dialog.chosen())
+    ui.settle()
+    baz = ui.env.rows()["Baz"]
+    assert (baz.mode, baz.installed) == ("watch", False)
+    assert not (env.addons / "Baz").exists()
+
+
+def test_search_download_only(ui) -> None:
+    env = ui.env
+    env.esoui.release(1, "Foo", "1.0", 1000, ["Foo"])
+    ui.refresh()
+    ui.settle()
+    dialog = search_dialog(ui)
+    choose(dialog, "Foo")
+    dialog.download_button.click()
+    ui.add_from_search(dialog.action, dialog.chosen())
+    ui.settle()
+    assert env.archives() == ["1/1000/Foo-1.0.zip"]
+    assert not (env.addons / "Foo").exists()
+
+
+def ttc_zip(tmp_path: Path, prices: str) -> bytes:
+    return make_zip(
+        tmp_path / "ttc.zip", {"PriceTableNA.lua": prices, "ItemLookUpTable_EN.lua": "-- en"}
+    ).read_bytes()
+
+
+def test_ttc_updates_after_refresh_once_a_day(ui, tmp_path: Path) -> None:
+    env = ui.env
+    write_addon(env.addons, "TamrielTradeCentre")
+    env.esoui.ttc["us"] = ttc_zip(tmp_path, "-- day 1")
+    ui.refresh()
+    ui.settle()
+    prices = env.addons / "TamrielTradeCentre" / "PriceTableNA.lua"
+    assert prices.read_text() == "-- day 1"
+    assert "Updated the TTC price table (NA)" in ui.statusBar().currentMessage()
+    assert ui.ttc_action.isEnabled()
+
+    env.esoui.ttc["us"] = ttc_zip(tmp_path, "-- day 2")
+    ui.refresh()
+    ui.settle()
+    assert prices.read_text() == "-- day 1"  # not due yet
+    assert env.esoui.ttc_requests == ["us"]
+    ui.ttc_action.trigger()  # the menu item always downloads
+    ui.settle()
+    assert prices.read_text() == "-- day 2"
+
+
+def test_ttc_auto_update_can_be_turned_off(ui, tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    env = ui.env
+    SettingsStore(ui._conn).save(replace(env.settings, ttc_auto_update=False))
+    write_addon(env.addons, "TamrielTradeCentre")
+    env.esoui.ttc["us"] = ttc_zip(tmp_path, "-- prices")
+    ui.refresh()
+    ui.settle()
+    assert env.esoui.ttc_requests == []
+
+
+def test_ttc_failure_reported_in_status_bar(ui) -> None:
+    env = ui.env
+    write_addon(env.addons, "TamrielTradeCentre")  # nothing served: the download fails
+    ui.refresh()
+    ui.settle()
+    assert "Could not update the TTC price table" in ui.statusBar().currentMessage()
+    assert ui.refresh_action.isEnabled()
+
+
+def test_installing_ttc_restores_the_price_table(ui, tmp_path: Path) -> None:
+    env = ui.env
+    env.esoui.release(
+        9,
+        "Tamriel Trade Centre",
+        "1.0",
+        1000,
+        ["TamrielTradeCentre"],
+        files={"TamrielTradeCentre/TamrielTradeCentre.txt": manifest("TamrielTradeCentre")},
+    )
+    env.esoui.ttc["us"] = ttc_zip(tmp_path, "-- prices")
+    ui.refresh()
+    ui.settle()
+    assert env.esoui.ttc_requests == []  # not installed yet
+    env_conn = connect(env.db)
+    env_conn.execute("INSERT INTO tracked (uid, mode, source) VALUES (9, 'install', 'search')")
+    env_conn.commit()
+    env_conn.close()
+    ui.reload_rows()
+    ui.select("Tamriel Trade Centre")
+    ui.update_action.trigger()
+    ui.settle()
+    assert (env.addons / "TamrielTradeCentre" / "PriceTableNA.lua").read_text() == "-- prices"
+
+
+def tree_items(tree) -> dict[str, object]:
+    items = [tree.topLevelItem(i) for i in range(tree.topLevelItemCount())]
+    return {item.text(0): item for item in items}
+
+
+def test_dependency_dialog(ui) -> None:
+    env = ui.env
+    write_addon(env.addons, "TraitBuddy", DependsOn="LibCK>=300 LibGone")
+    write_addon(env.addons, "LibCK", IsLibrary="true", AddOnVersion="301010")
+    write_addon(env.addons, "CharacterKnowledge")
+    write_addon(env.addons / "CharacterKnowledge", "LibCK", IsLibrary="true", AddOnVersion="301020")
+    write_addon(env.addons, "Fine", DependsOn="LibCK")
+    ui.refresh()
+    ui.settle()
+    from pyminion.db.repo import dir_display_names, load_dep_graph
+
+    dialog = DependencyDialog(
+        load_dep_graph(ui._conn), dir_display_names(ui._conn), ui, focus_dirs=["TraitBuddy"]
+    )
+    addons = tree_items(dialog.addons_tree)
+    trait = addons["TraitBuddy"]
+    assert trait.isExpanded() and trait.isSelected()
+    assert trait.text(2) == "1 problem"
+    children = {trait.child(i).text(0): trait.child(i) for i in range(trait.childCount())}
+    assert children["LibCK"].text(2) == "✓ bundled in CharacterKnowledge"
+    assert children["LibCK"].text(1) == "301020"
+    assert children["LibGone"].text(2) == "✗ missing"
+    bundled = addons["CharacterKnowledge"].child(0)
+    assert bundled.text(0) == "Bundled (1)"
+
+    libraries = tree_items(dialog.libraries_tree)
+    assert "shadowed" in libraries["LibCK"].text(2)
+    assert libraries["LibGone"].text(2) == "✗ missing"
+    assert "Missing: LibGone" in dialog.summary.text()
+    assert "Newer copy bundled in another add-on: LibCK" in dialog.summary.text()
+
+    dialog.problems_only.setChecked(True)
+    visible = [name for name, item in addons.items() if not item.isHidden()]
+    assert visible == ["TraitBuddy"]
+    assert not addons["Fine"].data(0, PROBLEM_ROLE)
+    dialog.problems_only.setChecked(False)
+    dialog.filter.setText("libgone")
+    assert [name for name, item in addons.items() if not item.isHidden()] == ["TraitBuddy"]

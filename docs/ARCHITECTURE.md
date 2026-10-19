@@ -15,6 +15,7 @@ Companion to `pyminion-explanation.md`. This captures the design decisions made 
 | Storage       | stdlib `sqlite3`; app dirs via `platformdirs`                               |
 | XML           | `defusedxml` for the RSS feed                                               |
 | Data source   | ESOUI/MMOUI v3 API (unofficial, used by Minion) + user's favorites RSS feed |
+| Prices        | Tamriel Trade Centre price table (optional, when TTC is installed)          |
 | Minion import | Skipped. Initial state comes from scanning the AddOns folder                |
 
 ## External data sources
@@ -28,7 +29,7 @@ No auth. Discovered from `https://api.mmoui.com/v3/globalconfig.json` -> `gameco
 | `filelist.json` (~2.6 MB, ~3.3k entries) | Catalog: `UID`, `UIName`, `UIAuthorName`, `UIVersion`, `UIDate` (ms epoch), `UICATID`, `UIFileInfoURL`, `UIDir` (top-level folders the zip installs), `UIDownloadTotal`, `UIFavoriteTotal`, `UICompatibility` |
 | `filedetails/{uid}.json`                 | `UIDownload` (direct zip URL), `UIFileName`, `UIMD5`, `UIChangeLog`, `UIDescription` (BBCode)                                                                                                                 |
 | `gameconfig.json`                        | Default AddOns path per OS, current game version, library category IDs (`AddOnLibraries`: `["53"]`)                                                                                                           |
-| `categorylist.json`                      | Category names (for display / search filters)                                                                                                                                                                 |
+| `categorylist.json`                      | Category names for the search filter (`UICATID`, `UICATTitle`), fetched on each refresh; a failure is only logged                                                                                             |
 
 Notes:
 
@@ -49,7 +50,24 @@ Only used to **import favorites** as tracked add-ons (`net/rss.py`). Each item l
 
 ### Tamriel Trade Centre
 
-If `TamrielTradeCentre` is installed: at startup, at most once per 24h, download the price table zip and extract it into `AddOns/TamrielTradeCentre/` (it contains `PriceTable*.lua` files). **TODO: confirm the exact URL and zip layout** (believed to be `https://{us|eu}.tamrieltradecentre.com/download/PriceTable`). Region (NA/EU) is a setting.
+`https://{us|eu}.tamrieltradecentre.com/download/PriceTable` (`net/ttc.py`) serves `PriceTable.zip`, about 3.5 MB. It holds loose files, no folders, that belong in `AddOns/TamrielTradeCentre/`:
+
+| File                          | Region      |
+| ----------------------------- | ----------- |
+| `PriceTableNA.lua`            | `us` only   |
+| `PriceTableEU.lua`            | `eu` only   |
+| `ItemLookUpTable_{XX}.lua` ×7 | both (same) |
+
+The server sends no `ETag` or `Last-Modified` and answers `HEAD` with 404, so there is no cheap "has it changed?" check. TTC regenerates the tables about once a day.
+
+`core/pricetable.py`:
+
+1. Runs after a refresh when TTC is installed (a `TamrielTradeCentre` folder with its manifest, not a symlink), the **Update the price table once a day** setting is on, and `meta.last_ttc_update` is at least 24 hours old (or was for other regions, or is in the future). **File ▸ Update TTC Price Table** runs it any time. Installing or updating TTC itself also runs it, because the clean replace removes the price files the TTC zip doesn't ship.
+2. Downloads each region's zip into a hidden staging folder inside the TTC folder (same volume), and extracts only names matching `PriceTable(NA|EU)?.lua` or `ItemLookUpTable_XX.lua` (`safezip.extract_files`; everything else in the zip is ignored). Each zip must contain its region's price file. Nothing in the TTC folder changes until every region has downloaded and checked out.
+3. Moves each file into place (`os.replace`). A locked file raises the usual "exit ESO" error. The TTC add-on's own files are never touched.
+4. Records `last_ttc_update` and `ttc_regions` in `meta`. An automatic update that fails only shows a status bar message; the menu item shows a dialog.
+
+Region is a setting: North America (`us`), Europe (`eu`), or both.
 
 ## Local data
 
@@ -82,7 +100,9 @@ CREATE TABLE catalog (
   category_id INTEGER, info_url TEXT, dirs TEXT /* JSON array */, downloads INTEGER,
   favorites INTEGER, is_library INTEGER
 );
-CREATE VIRTUAL TABLE catalog_fts USING fts5(name, author, content='catalog', content_rowid='uid');
+CREATE VIRTUAL TABLE catalog_fts USING fts5(name, author, content='catalog', content_rowid='uid',
+  tokenize='trigram');  -- substring search (0004)
+CREATE TABLE category (id INTEGER PRIMARY KEY, title TEXT);  -- from categorylist.json
 
 -- Add-ons the user cares about.
 CREATE TABLE tracked (
@@ -137,7 +157,7 @@ CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT);   -- JSON values
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);      -- etag, last_check, last_ttc_update
 ```
 
-Settings: `rss_url`, `archive_dir`, `addons_dir`, `versions_to_keep` (default 3), `theme` (`light|dark|auto`), `ttc_region`.
+Settings: `rss_url`, `archive_dir`, `addons_dir`, `versions_to_keep` (default 3), `theme` (`light|dark|auto`), `ttc_region` (`us|eu|both`), `ttc_auto_update` (default on).
 
 ## Package layout
 
@@ -155,12 +175,12 @@ src/pyminion/
     http.py              # httpx client: HTTPS-only, host allowlist, timeouts, size caps
     esoui.py             # filelist / filedetails / gameconfig -> dataclasses
     rss.py               # defusedxml parse -> list[uid]
-    ttc.py               # price table download
+    ttc.py               # TTC price table download
   core/
     manifest.py          # parse AddOn .txt/.addon manifests
     scanner.py           # scan AddOns folder, nested libs
     matcher.py           # folder -> catalog UID matching
-    deps.py              # dependency graph: satisfied/missing, broken by removal, orphaned libraries
+    deps.py              # dependency graph: satisfied/missing, broken by removal, orphans, tree
     versions.py          # version string comparison
     inventory.py         # rows for the main table
     refresh.py           # fetch catalog -> scan -> match -> sync versions (worker thread)
@@ -169,10 +189,12 @@ src/pyminion/
     installer.py         # filesystem: clean replace, remove, lock detection, crash recovery
     operations.py        # install/update/uninstall: API + archive + installer + database
     updates.py           # compare catalog vs tracked, honoring denylist
+    pricetable.py        # install the TTC price table, daily schedule
   ui/
     main_window.py
     addon_table.py       # QAbstractTableModel + proxy for filtering
-    search_dialog.py
+    search_dialog.py     # find add-ons on ESOUI: install / download only / watch
+    deps_dialog.py       # dependency tree: per add-on and per library
     match_dialog.py      # confirm ambiguous matches
     settings_dialog.py
     theme.py             # light/dark/auto via QStyleHints.setColorScheme (Fusion off macOS)
@@ -191,9 +213,9 @@ tests/
 3. Background: fetch RSS -> add any new favorite UIDs to `tracked` (`mode='install'`, `source='rss'`).
 4. Rescan the AddOns folder (pick up manual changes, refresh `dependency`).
 5. Compute updates and mark rows. **Notify and wait**: nothing is installed until the user clicks Update or Update All. `download_only` add-ons with updates are downloaded automatically (download, no install).
-6. If TTC is installed and `last_ttc_update` is more than 24h ago, refresh the price table.
+6. If TTC is installed and `last_ttc_update` is more than 24h ago, refresh the price table (see Tamriel Trade Centre).
 
-A **Refresh** button re-runs steps 2–5.
+A **Refresh** button re-runs steps 2–6. Steps 5 and 6 are background jobs, so they wait their turn (`MainWindow.run_when_idle`).
 
 ### Initial scan / matching
 
@@ -224,11 +246,12 @@ Seen on the dev machine:
 Rules:
 
 - **Scanner** walks each top-level folder up to 3 levels deep. It records every manifest whose folder name equals its file base name in `provider` (no symlink following, depth/file-count caps).
+- **Platform directives**: since Update 45 manifests can declare dependencies per platform. `PCDependsOn` / `PCOptionalDependsOn` count like `DependsOn` / `OptionalDependsOn`, since macOS, Windows and Linux all run the PC client. `ConsoleDependsOn` and the like are ignored. (Dolgubon's Lazy Writ Crafter declares LibAddonMenu-2.0 only through `PCDependsOn`.)
 - **Satisfied dependency**: `depends_on` is satisfied if *any* provider (embedded or standalone) has that name and `addon_version >= min_version`. The effective version is the highest one present. A dependency is only "missing" when no provider satisfies it. Only then do we offer to install the standalone library.
 - **Uninstall / update of an add-on that carries embedded libraries**: before removing or replacing it, compute which *other* add-ons are satisfied only by its embedded copies. Warn the user ("TraitBuddy relies on LibCharacterKnowledge bundled in CharacterKnowledge") and offer to install or update the standalone library first.
 - **Orphaned standalone libraries**: a standalone library is orphaned when no remaining manifest requires it. `OptionalDependsOn` doesn't count: add-ons list libraries they merely integrate with there (for load order) and work without them; LibAddonMenu-2.0, for example, optionally depends on LibHarvensAddonSettings. Embedded copies are never offered for deletion separately; they go with their parent folder.
-- **Informational**: flag a standalone library that is older than an embedded copy (it's shadowed) or fully redundant. Never auto-delete it.
-- **Dependency tree UI** shows where each dependency is satisfied from, e.g. `LibExtendedJournal 205031 (bundled in CharacterKnowledge)`.
+- **Informational**: flag a standalone library that is older than an embedded copy (it's shadowed) or the same version (a duplicate). Never auto-delete it.
+- **Dependency tree UI** shows where each dependency is satisfied from, e.g. `LibExtendedJournal 205031 (bundled in CharacterKnowledge)`. See "Dependency tree".
 
 ### Update detection
 
@@ -293,14 +316,31 @@ Enabled only when an archived zip of an older, non-denylisted release exists (`r
 
 ### Search
 
-FTS5 over `catalog` name/author, with filters (category, library-only, installed/tracked). Results can be tracked as `install`, `download_only`, or `watch`.
+**Add-ons ▸ Find Add-ons…** (Ctrl+F) searches the catalog (`repo.search_catalog`):
+
+- Every word must appear in the name or author, anywhere and in any case. Words of 3+ characters use the FTS5 index with the `trigram` tokenizer, so "addonmenu" finds `LibAddonMenu-2.0` (a word-based index can't). Shorter words fall back to `LIKE`. Each word is quoted, so FTS syntax typed by the user (`OR`, `NEAR(`, `*`, `"`) is matched literally.
+- Order: names that start with the text, then names containing every word (rather than matching only the author), then the most downloaded. An empty search lists everything that passes the filters, most downloaded first.
+- Filters: category, libraries only, hide add-ons already in the list. At most 300 results are shown; the dialog says when there are more.
+- The "In your list" column shows Installed, Not installed, Download only or Watch.
+- **Install** adds the chosen add-ons with `mode='install'`, `source='search'` and installs them (missing-library offers and folder conflicts work as usual). **Download Only** and **Watch** add them with that mode (or switch the mode of ones already listed); download-only add-ons are downloaded right away.
+- Searching takes 0.1–2 ms over the 3.3k entries, so it runs on the UI thread as the user types (250 ms debounce).
+
+### Dependency tree
+
+**Add-ons ▸ Dependencies…**, or **Show Dependencies…** on an installed add-on, which opens with that add-on expanded. Read-only. The dialog has two tabs:
+
+- **Add-ons**: each top-level folder, with the dependencies its manifest declares (required first, then optional). Each one shows the AddOnVersion of the copy ESO loads and where it comes from ("✓ installed", "✓ bundled in Character Knowledge", "✗ missing", "⚠ too old: needs AddOnVersion ≥ 41"). Dependencies expand into their own dependencies; a cycle is marked and not expanded. Folders that carry bundled copies list them under **Bundled**, with their own dependencies and whether ESO loads that copy.
+- **Libraries**: every installed library, plus anything another add-on requires, with all of its copies and who requires it (with the minimum version) or lists it as optional. A module requiring its own add-on (HarvestMap's modules) doesn't count.
+- A summary line lists missing and too-old dependencies, standalone libraries shadowed by a newer bundled copy, and same-version duplicates. **Problems only** keeps the add-ons and libraries with missing or too-old required dependencies. Shadowed and duplicate copies are informational and never acted on: the standalone copy is still needed if the add-on carrying the bundled one is removed.
+
+The copy ESO loads is taken to be the one with the highest AddOnVersion, the standalone copy on a tie (`DepGraph.loaded`).
 
 ## Security
 
 The threats: a hostile or compromised feed/API/CDN, malformed RSS, malicious zips (path traversal, symlinks, zip bombs), and HTML/markup injection into the UI.
 
-- **Network**: HTTPS only. Host allowlist (`api.mmoui.com`, `cdn.esoui.com`, `www.esoui.com`, `cdn-eso.mmoui.com`, TTC hosts). Every redirect hop is re-checked against the allowlist. Timeouts. Response size caps (JSON/RSS small, zips larger).
-- **Integrity**: verify MD5 from `filedetails` for every add-on zip before extraction. (MD5 only catches corruption, not tampering; we rely on TLS for authenticity.)
+- **Network**: HTTPS only. Host allowlist (`api.mmoui.com`, `cdn.esoui.com`, `www.esoui.com`, `cdn-eso.mmoui.com`, `us.` and `eu.tamrieltradecentre.com`). Every redirect hop is re-checked against the allowlist. Timeouts. Response size caps (JSON/RSS small, zips larger).
+- **Integrity**: verify MD5 from `filedetails` for every add-on zip before extraction. (MD5 only catches corruption, not tampering; we rely on TLS for authenticity.) TTC publishes no checksum, so the price table relies on TLS alone; only its known `.lua` file names are ever written, and only inside the TTC folder.
 - **RSS**: parse with `defusedxml` (entity declarations and external references are refused, so entity expansion and XXE fail). 2 MB cap. Accept only `esoui.com` add-on page links (`/downloads/info{UID}-….html` or `/downloads/fileinfo.php?id={UID}`). The link is never fetched: the UID is looked up in the catalog, and the feed's text is ignored.
 - **API fields**: validate types. Folder names (`UIDir`, zip top-level entries, scanned dirs) must pass `paths.is_safe_dir_name`. Real add-ons use `' ! & +` and spaces, so instead of allowlisting characters it rejects path separators, control characters, characters Windows forbids (`<>:"/\|?*`), a leading `.` or space, a trailing `.` or space, Windows device names, and `SavedVariables`.
 - **Zip extraction (`safezip`)**:
@@ -309,13 +349,14 @@ The threats: a hostile or compromised feed/API/CDN, malformed RSS, malicious zip
   - cap file count, total uncompressed size, and per-file compression ratio (zip bomb)
   - after joining, `resolved.is_relative_to(staging_root)` must hold for every path
   - never use `ZipFile.extractall`; write each member ourselves
+  - `extract_files` (TTC): loose files only, written only if the whole name matches an allowlist pattern; at most 100 entries
 - **Filesystem sandbox**: all writes go through a helper that resolves the path and asserts it is inside one of `{addons_dir, archive_dir, user_data_dir}`. Deletes only target folders recorded as owned (or explicitly chosen unmanaged folders), always directly under `addons_dir`, never following symlinks.
 - **UI**: all remote strings shown as plain text (`Qt.TextFormat.PlainText`). Qt labels auto-detect rich text otherwise. BBCode descriptions are rendered by our own small whitelist converter, or shown as plain text. Links open only if they are on the allowlisted ESOUI hosts.
 - **SQL**: parameterized queries only.
 
 ## Concurrency
 
-Qt main thread for UI. Network and disk jobs run as `QRunnable`s on `QThreadPool` with a synchronous `httpx.Client`, and report results, progress and exceptions via signals. **One background job at a time** (refresh, install, uninstall): the window is "busy" while one runs and its actions are disabled, so two jobs never touch AddOns or the database at once. Downloads are sequential for now.
+Qt main thread for UI. Network and disk jobs run as `QRunnable`s on `QThreadPool` with a synchronous `httpx.Client`, and report results, progress and exceptions via signals. **One background job at a time** (refresh, install, uninstall, price table): the window is "busy" while one runs and its actions are disabled, so two jobs never touch AddOns or the database at once. Follow-up work (download-only downloads, the price table) is queued with `run_when_idle` and starts when the running job, and anything it started, has finished. Downloads are sequential for now.
 
 SQLite connections can't be shared across threads: jobs open their own connection, and anything they need from the UI's connection (e.g. settings) is read on the UI thread before the job starts.
 

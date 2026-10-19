@@ -39,18 +39,26 @@ from pyminion.core.operations import (
     Target,
     UninstallReport,
 )
+from pyminion.core.pricetable import TTC_DIR, PriceTableResult, now_utc, price_table_due
 from pyminion.core.refresh import RefreshReport, refresh
 from pyminion.core.updates import Status
 from pyminion.db.repo import (
+    META_LAST_TTC_UPDATE,
     META_SETUP_COMPLETE,
+    META_TTC_REGIONS,
+    SearchHit,
     dir_display_names,
+    get_meta,
     load_catalog,
+    load_categories,
     load_dep_graph,
     pending_matches,
     resolve_match,
+    search_catalog,
     set_meta,
     set_mode,
     sync_installed_versions,
+    track,
 )
 from pyminion.net.http import is_allowed_url, make_client
 from pyminion.paths import catalog_cache_path
@@ -63,7 +71,9 @@ from pyminion.ui.addon_table import (
     AddonTableModel,
     Column,
 )
+from pyminion.ui.deps_dialog import DependencyDialog
 from pyminion.ui.match_dialog import MatchDialog
+from pyminion.ui.search_dialog import SearchAction, SearchDialog
 from pyminion.ui.settings_dialog import SettingsDialog
 from pyminion.ui.theme import apply_theme
 from pyminion.ui.workers import BackgroundRunner, ProgressFn
@@ -141,6 +151,7 @@ class MainWindow(QMainWindow):
         self._db_path = db_path
         self._runner = BackgroundRunner(self)
         self._busy = False
+        self._when_idle: list[Callable[[], object]] = []  # run in order once no job is running
         self.setWindowTitle("PyMinion")
         self.resize(1100, 700)
 
@@ -161,6 +172,21 @@ class MainWindow(QMainWindow):
     # --- construction ---------------------------------------------------------------------------
 
     def _build_actions(self) -> None:
+        self.find_action = QAction("&Find Add-ons…", self)
+        self.find_action.setShortcut(QKeySequence.StandardKey.Find)
+        self.find_action.setToolTip("Search ESOUI for add-ons to install, download, or watch")
+        self.find_action.triggered.connect(self.open_search)
+
+        self.deps_action = QAction("&Dependencies…", self)
+        self.deps_action.setToolTip(
+            "Show what each add-on needs, where it comes from, and what uses each library"
+        )
+        self.deps_action.triggered.connect(lambda: self.show_dependencies())
+
+        self.ttc_action = QAction("Update &TTC Price Table", self)
+        self.ttc_action.setToolTip("Download the latest Tamriel Trade Centre prices now")
+        self.ttc_action.triggered.connect(lambda: self.update_price_table())
+
         self.refresh_action = QAction("&Refresh", self)
         self.refresh_action.setShortcuts([QKeySequence.StandardKey.Refresh, QKeySequence("Ctrl+R")])
         self.refresh_action.setToolTip("Check ESOUI for updates and rescan the AddOns folder")
@@ -230,11 +256,14 @@ class MainWindow(QMainWindow):
     def _build_menus(self) -> None:
         file_menu = self.menuBar().addMenu("&File")
         file_menu.addAction(self.refresh_action)
+        file_menu.addAction(self.ttc_action)
         file_menu.addSeparator()
         file_menu.addAction(self.settings_action)
         file_menu.addSeparator()
         file_menu.addAction(self.quit_action)
         addon_menu = self.menuBar().addMenu("&Add-ons")
+        addon_menu.addAction(self.find_action)
+        addon_menu.addSeparator()
         for action in (
             self.update_action,
             self.update_all_action,
@@ -246,12 +275,14 @@ class MainWindow(QMainWindow):
         addon_menu.addSeparator()
         addon_menu.addMenu(self.mode_menu)
         addon_menu.addAction(self.show_downloads_action)
+        addon_menu.addAction(self.deps_action)
         self.menuBar().addMenu("&Help").addAction(self.about_action)
 
     def _build_toolbar(self) -> None:
         toolbar = self.addToolBar("Main")
         toolbar.setMovable(False)
         toolbar.addAction(self.refresh_action)
+        toolbar.addAction(self.find_action)
         toolbar.addSeparator()
         toolbar.addAction(self.update_action)
         toolbar.addAction(self.update_all_action)
@@ -377,6 +408,8 @@ class MainWindow(QMainWindow):
         installable = [r for r in selected if can_install(r)]
         idle = not self._busy
         self.refresh_action.setEnabled(idle)
+        self.find_action.setEnabled(idle)
+        self.ttc_action.setEnabled(idle and self._ttc_installed())
         self.update_action.setEnabled(idle and bool(installable))
         only_new = installable and all(r.status is Status.NOT_INSTALLED for r in installable)
         self.update_action.setText("&Install" if only_new else "&Update")
@@ -411,15 +444,27 @@ class MainWindow(QMainWindow):
         def done(result: Any) -> None:
             self._set_busy(False)
             on_done(result)
+            self._run_queued()
 
         def failed(exc: Exception) -> None:
             self._set_busy(False)
             self.statusBar().clearMessage()
             self.reload_rows()  # a failed job may still have changed something
             (on_error or self._show_error)(exc)
+            self._run_queued()
 
         self._runner.run(fn, done, failed, self.statusBar().showMessage)
         return True
+
+    def run_when_idle(self, task: Callable[[], object]) -> None:
+        """Run `task` now if no job is running, otherwise after the running job (and anything it
+        starts) has finished."""
+        self._when_idle.append(task)
+        self._run_queued()
+
+    def _run_queued(self) -> None:
+        while self._when_idle and not self._busy:
+            self._when_idle.pop(0)()
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
@@ -449,6 +494,12 @@ class MainWindow(QMainWindow):
         missing = [m for o in outcomes for m in o.missing]
         if missing:
             self._offer_missing(missing)
+        # Installing TTC replaces its folder, which removes the price table it doesn't ship.
+        ttc = {r.uid for r in self._model.rows() if r.installed and TTC_DIR in r.dirs}
+        if verb in ("Installed", "Updated", "Rolled back") and any(
+            o.ok and o.uid in ttc for o in outcomes
+        ):
+            self.run_when_idle(lambda: self.update_price_table(automatic=True, force=True))
 
     def _report_outcomes(self, outcomes: list[Outcome], verb: str) -> None:
         failures = [o for o in outcomes if not o.ok]
@@ -512,6 +563,7 @@ class MainWindow(QMainWindow):
                 message += f" Could not read your favorites feed ({report.rss_error})."
             self.statusBar().showMessage(message)
         self.download_pending()
+        self.run_when_idle(lambda: self.update_price_table(automatic=True))
 
     # --- install / update -----------------------------------------------------------------------
 
@@ -522,15 +574,19 @@ class MainWindow(QMainWindow):
         self._install(self._updatable_rows())
 
     def _install(self, rows: list[AddonRow]) -> None:
-        if len(rows) == 1:
-            self._install_one(rows[0].uid, rows[0].name, replace_conflicts=False)
-        elif rows:
-            uids = [r.uid for r in rows]
+        self._install_uids([(r.uid, r.name) for r in rows if r.uid is not None], "Updated")
+
+    def _install_uids(self, items: list[tuple[int, str]], verb: str) -> None:
+        if len(items) == 1:
+            self._install_one(items[0][0], items[0][1], replace_conflicts=False)
+        elif items:
+            uids = [uid for uid, _name in items]
             make_ops = self._operations_factory()
             self._start_job(
-                f"Updating {_plural(len(rows), 'add-on')}…",
+                f"{'Updating' if verb == 'Updated' else 'Installing'} "
+                f"{_plural(len(items), 'add-on')}…",
                 lambda progress: make_ops(progress).update_many(uids),
-                lambda outcomes: self._show_outcomes(outcomes, "Updated"),
+                lambda outcomes: self._show_outcomes(outcomes, verb),
             )
 
     def _install_one(self, uid: int, name: str, *, replace_conflicts: bool) -> None:
@@ -736,6 +792,91 @@ class MainWindow(QMainWindow):
             lambda outcomes: self._show_outcomes(outcomes, "Installed"),
         )
 
+    # --- search ---------------------------------------------------------------------------------
+
+    def open_search(self) -> None:
+        if self._busy:
+            return
+
+        def search(text: str, category: int | None, libraries: bool, hide: bool):
+            return search_catalog(
+                self._conn, text, category_id=category, libraries_only=libraries, hide_tracked=hide
+            )
+
+        dialog = SearchDialog(search, load_categories(self._conn), open_esoui_page, self)
+        if dialog.exec() and dialog.action is not None:
+            self.add_from_search(dialog.action, dialog.chosen())
+
+    def add_from_search(self, action: SearchAction, hits: list[SearchHit]) -> None:
+        """Track the chosen add-ons with the mode for `action`; install or download them."""
+        if self._busy or not hits:
+            return
+        track(self._conn, [h.entry.uid for h in hits], action.value, "search")
+        self.reload_rows()
+        self._select({(h.entry.uid, "") for h in hits})
+        if action is SearchAction.INSTALL:
+            self._install_uids(
+                [(h.entry.uid, h.entry.name) for h in hits if not h.installed], "Installed"
+            )
+        elif action is SearchAction.DOWNLOAD_ONLY:
+            self.download_pending()
+        else:
+            self.statusBar().showMessage(
+                f"Watching {_plural(len(hits), 'add-on')}; updates will show in the list."
+            )
+
+    # --- dependencies ----------------------------------------------------------------------------
+
+    def show_dependencies(self, focus_dirs: tuple[str, ...] = ()) -> None:
+        dialog = DependencyDialog(
+            load_dep_graph(self._conn), dir_display_names(self._conn), self, focus_dirs
+        )
+        dialog.exec()
+
+    # --- TTC price table -------------------------------------------------------------------------
+
+    def _ttc_installed(self) -> bool:
+        return any(TTC_DIR in r.dirs and r.installed for r in self._model.rows())
+
+    def update_price_table(self, *, automatic: bool = False, force: bool = False) -> bool:
+        """Download the TTC price table. Automatic updates happen at most once a day (unless
+        `force`), only if enabled in Settings, and report problems in the status bar only."""
+        settings = self._settings_store.load()
+        regions = settings.ttc_region.regions
+        if not self._ttc_installed():
+            if not automatic:
+                QMessageBox.information(
+                    self, "TTC not installed", "The TamrielTradeCentre add-on isn't installed."
+                )
+            return False
+        if automatic and not settings.ttc_auto_update:
+            return False
+        last = get_meta(self._conn, META_LAST_TTC_UPDATE)
+        last_regions = get_meta(self._conn, META_TTC_REGIONS)
+        if automatic and not force and not price_table_due(last, last_regions, regions, now_utc()):
+            return False
+        make_ops = self._operations_factory()
+
+        def on_error(exc: Exception) -> None:
+            if automatic:
+                self.statusBar().showMessage(f"Could not update the TTC price table: {exc}")
+            else:
+                self._show_error(exc)
+
+        return self._start_job(
+            "Downloading the Tamriel Trade Centre price table…",
+            lambda progress: make_ops(progress).update_price_table(regions),
+            self._on_price_table_done,
+            on_error,
+        )
+
+    def _on_price_table_done(self, result: PriceTableResult) -> None:
+        names = {"us": "NA", "eu": "EU"}
+        regions = " and ".join(names[r] for r in result.regions)
+        self.statusBar().showMessage(
+            f"Updated the TTC price table ({regions}) at {datetime.now().strftime('%H:%M')}."
+        )
+
     # --- matches --------------------------------------------------------------------------------
 
     def review_matches(self) -> None:
@@ -778,6 +919,10 @@ class MainWindow(QMainWindow):
             menu.addMenu(self.mode_menu)
         if row.has_archive:
             menu.addAction(self.show_downloads_action)
+        if row.installed:
+            menu.addAction("Show Dependencies…").triggered.connect(
+                lambda: self.show_dependencies(row.dirs)
+            )
         if not menu.isEmpty():
             menu.addSeparator()
         open_action = menu.addAction("Open on ESOUI")
