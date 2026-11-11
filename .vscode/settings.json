@@ -1,7 +1,11 @@
 {
   "cSpell.words": [
+    "addonmenu",
+    "appauthor",
     "categorylist",
+    "dataclasses",
     "defusedxml",
+    "Dolgubon's",
     "ESOUI",
     "extractall",
     "favoriting",
@@ -9,14 +13,20 @@
     "filelist",
     "gameconfig",
     "httpx",
+    "LOCALAPPDATA",
     "MMOUI",
     "platformdirs",
+    "pricetable",
     "pyminion",
     "pyproject",
     "pytest",
+    "Raidificator",
     "rescan",
     "safezip",
+    "stdlib",
     "Tamriel",
+    "tamrieltradecentre",
+    "UICATID",
     "unfavoriting"
   ]
 }

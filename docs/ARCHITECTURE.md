@@ -1,6 +1,18 @@
 # PyMinion Architecture
 
-Companion to `pyminion-explanation.md`. This captures the design decisions made so far.
+How PyMinion is built and why. [`README.md`](../README.md) covers what it does and how to use it.
+
+## Goals
+
+PyMinion replaces ESOUI's Minion, whose Java/JavaFX libraries don't run on Apple Silicon. It keeps Minion's core job: track the add-ons the user wants, notice new releases on ESOUI, and install them into the game's AddOns folder.
+
+Requirements that shaped the design:
+
+- **No background service.** Users don't leave the app running, so nothing depends on scheduled jobs: PyMinion checks at startup and on **Refresh**, and anything periodic (the TTC price table) is "at most once a day, when the app happens to run".
+- **Notify, then wait.** Updates are shown, never installed on their own. Download-only add-ons are the exception: downloading changes nothing in the game.
+- **The app lives outside the game's folders** and reads and writes the AddOns folder and a separate Downloads folder, both user settings.
+- **Undo** a bad release: reinstall the previous version and skip the bad one until the next release.
+- **Security first.** Feeds, API responses and zips all come from the network and are treated as hostile (see Security).
 
 ## Decisions
 
@@ -10,13 +22,14 @@ Companion to `pyminion-explanation.md`. This captures the design decisions made 
 | Run mode      | `uv run pyminion` (no packaging, no license yet)                            |
 | Game install  | `live` only (PTS later, maybe)                                              |
 | Python        | 3.13, uv + `pyproject.toml`, ruff, pytest                                   |
-| GUI           | PySide6 (Qt 6, LGPL)                                                        |
+| GUI           | PySide6 (Qt 6, LGPL): native-looking widgets, first-party Qt bindings       |
 | HTTP          | httpx (sync client, run on Qt worker threads)                               |
 | Storage       | stdlib `sqlite3`; app dirs via `platformdirs`                               |
 | XML           | `defusedxml` for the RSS feed                                               |
 | Data source   | ESOUI/MMOUI v3 API (unofficial, used by Minion) + user's favorites RSS feed |
 | Prices        | Tamriel Trade Centre price table (optional, when TTC is installed)          |
 | Minion import | Skipped. Initial state comes from scanning the AddOns folder                |
+| Downloads     | From the API's direct zip URL; ESOUI web pages are never scraped            |
 
 ## External data sources
 
@@ -28,12 +41,13 @@ No auth. Discovered from `https://api.mmoui.com/v3/globalconfig.json` -> `gameco
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `filelist.json` (~2.6 MB, ~3.3k entries) | Catalog: `UID`, `UIName`, `UIAuthorName`, `UIVersion`, `UIDate` (ms epoch), `UICATID`, `UIFileInfoURL`, `UIDir` (top-level folders the zip installs), `UIDownloadTotal`, `UIFavoriteTotal`, `UICompatibility` |
 | `filedetails/{uid}.json`                 | `UIDownload` (direct zip URL), `UIFileName`, `UIMD5`, `UIChangeLog`, `UIDescription` (BBCode)                                                                                                                 |
-| `gameconfig.json`                        | Default AddOns path per OS, current game version, library category IDs (`AddOnLibraries`: `["53"]`)                                                                                                           |
+| `gameconfig.json`                        | Not fetched. Its library category list (`AddOnLibraries`: `["53"]`) is hard-coded in `net/esoui.py`                                                                                                           |
 | `categorylist.json`                      | Category names for the search filter (`UICATID`, `UICATTitle`), fetched on each refresh; a failure is only logged                                                                                             |
 
 Notes:
 
 - **No archived versions** are exposed. Undo is possible only for versions PyMinion has kept locally.
+- The favorites feed and the catalog both identify add-ons by UID, so the add-on page a feed item links to is never fetched: the download URL comes from `filedetails/{uid}`.
 - The update check is a single `filelist.json` fetch, compared against local state. The server sends no `ETag`/`Last-Modified` (only `Cache-Control: max-age=3600`), so it is downloaded on every refresh; the last good copy is cached as an offline fallback.
 - Names and authors can contain HTML entities (`&amp;`, `&#1048;`) and are unescaped on parse.
 - The API is unofficial. It is isolated in `net/esoui.py`, which validates every field and skips malformed entries.
@@ -45,7 +59,7 @@ Only used to **import favorites** as tracked add-ons (`net/rss.py`). Each item l
 - Each UID is imported **once** (`rss_seen` table). Removing an imported add-on from the list in PyMinion sticks, even while it's still a favorite on ESOUI.
 - New favorites are tracked as `mode='install'`, `source='rss'` and show as **Not installed**. Nothing is installed automatically.
 - The import runs after the scan and matching, so favorites that are already installed are left alone and don't count as "added".
-- There is no separate favorite flag inside PyMinion. The spec's "favorite, but don't download" is the **Watch** mode.
+- There is no separate favorite flag inside PyMinion. "Track it, but don't download it" is the **Watch** mode.
 - A feed failure is reported in the status bar and doesn't stop the refresh.
 
 ### Tamriel Trade Centre
@@ -84,78 +98,30 @@ Set the `PYMINION_DATA_DIR` environment variable to use a different directory in
 ```text
 pyminion.db          # SQLite
 archive/{uid}/{UIDate}/{UIFileName}   # downloaded zips (retention = N versions); default location, a setting
-cache/filelist.json  # last catalog copy + ETag
+cache/filelist.json  # last good catalog copy (offline fallback)
 ```
 
 Downloads folder and AddOns folder are user settings. Defaults: `<data directory>/archive`, and `Elder Scrolls Online/live/AddOns` inside the user's Documents folder (`paths.default_addons_dir()`; on Linux it also checks the Steam Proton prefix).
 
-### SQLite schema (first draft)
+### Database
 
-The authoritative schema is `src/pyminion/db/migrations/`. Differences from this draft: `tracked.uid` has no foreign key to `catalog`, so an add-on removed from ESOUI stays tracked; `installed_dir.uid` is `ON DELETE SET NULL`; `dependency` cascades with `provider`.
+SQLite, one file. `db/migrations/NNNN_*.sql` is the authoritative schema; each migration runs once, in its own transaction, and `PRAGMA user_version` records the last one applied. A database from a newer PyMinion is refused rather than opened.
 
-```sql
--- Catalog mirror of filelist.json (refreshed on each check). FTS5 for search.
-CREATE TABLE catalog (
-  uid INTEGER PRIMARY KEY, name TEXT, author TEXT, version TEXT, date_ms INTEGER,
-  category_id INTEGER, info_url TEXT, dirs TEXT /* JSON array */, downloads INTEGER,
-  favorites INTEGER, is_library INTEGER
-);
-CREATE VIRTUAL TABLE catalog_fts USING fts5(name, author, content='catalog', content_rowid='uid',
-  tokenize='trigram');  -- substring search (0004)
-CREATE TABLE category (id INTEGER PRIMARY KEY, title TEXT);  -- from categorylist.json
-
--- Add-ons the user cares about.
-CREATE TABLE tracked (
-  uid INTEGER PRIMARY KEY REFERENCES catalog(uid),
-  mode TEXT NOT NULL CHECK (mode IN ('install','download_only','watch')),
-  favorite INTEGER NOT NULL DEFAULT 0,  -- unused (from 0001; kept to avoid a table rebuild)
-  source TEXT NOT NULL,              -- 'rss' | 'scan' | 'search' | 'dependency'
-  installed_version TEXT,            -- NULL if not installed
-  installed_date_ms INTEGER,         -- catalog UIDate of installed version (primary update signal)
-  previous_version TEXT              -- for Undo bookkeeping
-);
-
--- Which add-on owns which top-level folder in AddOns.
-CREATE TABLE installed_dir (
-  dir_name TEXT PRIMARY KEY,
-  uid INTEGER REFERENCES tracked(uid)   -- NULL = unmanaged
-);
-
--- Downloaded zips kept for Undo.
-CREATE TABLE archive (
-  id INTEGER PRIMARY KEY, uid INTEGER, version TEXT, date_ms INTEGER,
-  file_name TEXT, path TEXT, md5 TEXT, size INTEGER, downloaded_at TEXT,
-  UNIQUE (uid, version)
-);
-
-CREATE TABLE denylist (uid INTEGER, version TEXT, created_at TEXT, PRIMARY KEY (uid, version));
-
--- Every manifest found on disk, top-level or nested (see "Embedded libraries").
-CREATE TABLE provider (
-  name TEXT,              -- manifest base name, e.g. 'LibExtendedJournal'
-  addon_version INTEGER,  -- ## AddOnVersion, nullable
-  top_dir TEXT,           -- top-level AddOns folder it lives in, e.g. 'CharacterKnowledge'
-  rel_path TEXT,          -- path of its folder relative to AddOns
-  embedded INTEGER,       -- 1 if nested inside another add-on's folder
-  PRIMARY KEY (rel_path)
-);
-
--- Parsed from manifests (## DependsOn / ## OptionalDependsOn), refreshed on install/scan.
-CREATE TABLE dependency (
-  provider_path TEXT REFERENCES provider(rel_path),  -- the dependent manifest
-  depends_on TEXT,        -- required add-on/library name (matches provider.name)
-  min_version INTEGER,    -- from "Name>=123", nullable
-  optional INTEGER,
-  PRIMARY KEY (provider_path, depends_on)
-);
-
--- Candidates that need the user to confirm a match during the initial scan.
-CREATE TABLE match_candidate (dir_name TEXT, uid INTEGER, score REAL, PRIMARY KEY (dir_name, uid));
-
-CREATE TABLE rss_seen (uid INTEGER PRIMARY KEY, seen_at TEXT);  -- favorites already imported
-CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT);   -- JSON values
-CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);      -- etag, last_check, last_ttc_update
-```
+| Table             | Holds                                                                                                                                                                                                                                                                                              |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `catalog`         | Mirror of `filelist.json`, replaced on each refresh: uid, name, author, version, `date_ms`, category, info URL, `dirs` (JSON), downloads, `is_library`                                                                                                                                             |
+| `catalog_fts`     | FTS5 index over name and author (`tokenize='trigram'`), external content from `catalog`, rebuilt with it                                                                                                                                                                                           |
+| `category`        | Category id → title, from `categorylist.json`                                                                                                                                                                                                                                                      |
+| `tracked`         | Add-ons in the user's list: `mode` (install, download_only, watch), `source` (rss, scan, search, dependency), installed version and release date, previous version, last manifest version seen. No foreign key to `catalog`, so an add-on removed from ESOUI stays listed. (`favorite` is unused.) |
+| `installed_dir`   | Top-level AddOns folder → owning add-on (`NULL` = unmanaged), plus the user's "leave unmanaged" choice                                                                                                                                                                                             |
+| `archive`         | Downloaded zips kept for Undo: version, release date, file, MD5, size                                                                                                                                                                                                                              |
+| `denylist`        | (uid, version) releases undone by the user                                                                                                                                                                                                                                                         |
+| `provider`        | Every manifest on disk, top-level or nested: name, `AddOnVersion`, title, author, version, `IsLibrary`, top-level folder, embedded flag                                                                                                                                                            |
+| `dependency`      | Each manifest's `DependsOn` / `OptionalDependsOn` entries with minimum versions; cascades with `provider`                                                                                                                                                                                          |
+| `match_candidate` | Possible ESOUI matches for ambiguous folders, with scores                                                                                                                                                                                                                                          |
+| `rss_seen`        | Favorites already imported                                                                                                                                                                                                                                                                         |
+| `setting`         | User settings, JSON values                                                                                                                                                                                                                                                                         |
+| `meta`            | `setup_complete`, `last_refresh`, `last_ttc_update`, `ttc_regions`                                                                                                                                                                                                                                 |
 
 Settings: `rss_url`, `archive_dir`, `addons_dir`, `versions_to_keep` (default 3), `theme` (`light|dark|auto`), `ttc_region` (`us|eu|both`), `ttc_auto_update` (default on).
 
@@ -208,14 +174,14 @@ tests/
 
 ### Startup
 
-1. Load settings. On first run, open Settings (AddOns folder, RSS URL) and then run the **initial scan**.
-2. Background: fetch `filelist.json` -> refresh `catalog`.
-3. Background: fetch RSS -> add any new favorite UIDs to `tracked` (`mode='install'`, `source='rss'`).
-4. Rescan the AddOns folder (pick up manual changes, refresh `dependency`).
+1. Load settings. On first run, open Settings (AddOns folder, Downloads folder, RSS URL) and then run the **initial scan**.
+2. Background (`core/refresh.py`): fetch `filelist.json` -> refresh `catalog`; fetch `categorylist.json` and the favorites feed.
+3. Rescan the AddOns folder (pick up manual changes, refresh `provider`/`dependency`), match new folders, sync installed versions.
+4. Import new favorites into `tracked` (`mode='install'`, `source='rss'`). This comes after matching so installed favorites aren't counted as new.
 5. Compute updates and mark rows. **Notify and wait**: nothing is installed until the user clicks Update or Update All. `download_only` add-ons with updates are downloaded automatically (download, no install).
 6. If TTC is installed and `last_ttc_update` is more than 24h ago, refresh the price table (see Tamriel Trade Centre).
 
-A **Refresh** button re-runs steps 2–6. Steps 5 and 6 are background jobs, so they wait their turn (`MainWindow.run_when_idle`).
+**Refresh** re-runs steps 2–6. Steps 5 and 6 are background jobs, so they wait their turn (`MainWindow.run_when_idle`).
 
 ### Initial scan / matching
 
@@ -237,18 +203,18 @@ Add-ons often ship their own copy of a library inside their folder. For example,
 
 Seen on the dev machine:
 
-| Top-level folder     | Embedded manifests                                                                             |
-| -------------------- | ---------------------------------------------------------------------------------------------- |
-| `CharacterKnowledge` | `LibExtendedJournal` 205031, `LibCharacterKnowledge` 301020 (standalone copy is older, 301010) |
-| `HarvestMap`         | `Libs/NodeDetection`, `Modules/HarvestMap*` (6)                                                |
-| `LibMediaProvider`   | `PC/LibMediaProvider-1.0`                                                                      |
+| Top-level folder     | Embedded manifests                                                                               |
+| -------------------- | ------------------------------------------------------------------------------------------------ |
+| `CharacterKnowledge` | `LibExtendedJournal` 205031, `LibCharacterKnowledge` 301020 (the standalone copy was once older) |
+| `HarvestMap`         | `Libs/NodeDetection`, `Modules/HarvestMap*` (6)                                                  |
+| `LibMediaProvider`   | `PC/LibMediaProvider-1.0`                                                                        |
 
 Rules:
 
 - **Scanner** walks each top-level folder up to 3 levels deep. It records every manifest whose folder name equals its file base name in `provider` (no symlink following, depth/file-count caps).
 - **Platform directives**: since Update 45 manifests can declare dependencies per platform. `PCDependsOn` / `PCOptionalDependsOn` count like `DependsOn` / `OptionalDependsOn`, since macOS, Windows and Linux all run the PC client. `ConsoleDependsOn` and the like are ignored. (Dolgubon's Lazy Writ Crafter declares LibAddonMenu-2.0 only through `PCDependsOn`.)
 - **Satisfied dependency**: `depends_on` is satisfied if *any* provider (embedded or standalone) has that name and `addon_version >= min_version`. The effective version is the highest one present. A dependency is only "missing" when no provider satisfies it. Only then do we offer to install the standalone library.
-- **Uninstall / update of an add-on that carries embedded libraries**: before removing or replacing it, compute which *other* add-ons are satisfied only by its embedded copies. Warn the user ("TraitBuddy relies on LibCharacterKnowledge bundled in CharacterKnowledge") and offer to install or update the standalone library first.
+- **Removing an add-on that carries embedded libraries**: before uninstalling, compute which *other* add-ons are satisfied only by its embedded copies, warn ("TraitBuddy needs LibCharacterKnowledge (bundled in CharacterKnowledge)") and offer to install the standalone library first. An update that drops a bundled copy is caught by the dependency check after the install, which offers the standalone library.
 - **Orphaned standalone libraries**: a standalone library is orphaned when no remaining manifest requires it. `OptionalDependsOn` doesn't count: add-ons list libraries they merely integrate with there (for load order) and work without them; LibAddonMenu-2.0, for example, optionally depends on LibHarvensAddonSettings. Embedded copies are never offered for deletion separately; they go with their parent folder.
 - **Informational**: flag a standalone library that is older than an embedded copy (it's shadowed) or the same version (a duplicate). Never auto-delete it.
 - **Dependency tree UI** shows where each dependency is satisfied from, e.g. `LibExtendedJournal 205031 (bundled in CharacterKnowledge)`. See "Dependency tree".
@@ -350,8 +316,8 @@ The threats: a hostile or compromised feed/API/CDN, malformed RSS, malicious zip
   - after joining, `resolved.is_relative_to(staging_root)` must hold for every path
   - never use `ZipFile.extractall`; write each member ourselves
   - `extract_files` (TTC): loose files only, written only if the whole name matches an allowlist pattern; at most 100 entries
-- **Filesystem sandbox**: all writes go through a helper that resolves the path and asserts it is inside one of `{addons_dir, archive_dir, user_data_dir}`. Deletes only target folders recorded as owned (or explicitly chosen unmanaged folders), always directly under `addons_dir`, never following symlinks.
-- **UI**: all remote strings shown as plain text (`Qt.TextFormat.PlainText`). Qt labels auto-detect rich text otherwise. BBCode descriptions are rendered by our own small whitelist converter, or shown as plain text. Links open only if they are on the allowlisted ESOUI hosts.
+- **Filesystem sandbox**: archive paths are resolved and checked to stay inside the Downloads folder (`paths.ensure_within`). In AddOns, only validated top-level folder names are written or removed, always directly under the AddOns folder, never through symlinks; the TTC update writes only its known file names inside the TTC folder. Deletes only target folders recorded as owned (or unmanaged folders the user chose).
+- **UI**: remote strings are shown as plain text (`Qt.TextFormat.PlainText`), since Qt labels otherwise auto-detect rich text. Add-on descriptions and changelogs aren't shown. Links open in the browser only if they are HTTPS on `www.esoui.com`.
 - **SQL**: parameterized queries only.
 
 ## Concurrency
@@ -360,10 +326,6 @@ Qt main thread for UI. Network and disk jobs run as `QRunnable`s on `QThreadPool
 
 SQLite connections can't be shared across threads: jobs open their own connection, and anything they need from the UI's connection (e.g. settings) is read on the UI thread before the job starts.
 
-## Milestones
+## Build history
 
-1. **Skeleton**: project setup, settings, DB + migrations, empty main window, theme switching.
-2. **Read-only**: catalog fetch, scanner, manifest parser, matcher + Match dialog, add-on table with update badges and links.
-3. **Write path**: hardened HTTP, downloader + archive retention, safezip, installer (install/update/update all/uninstall).
-4. **Lifecycle**: Undo + denylist, download-only/watch modes, RSS import, dependency warnings, orphaned-library removal.
-5. **Extras**: search dialog, TTC price table, dependency tree view.
+Built in five milestones, all complete: (1) skeleton, settings, database and theme; (2) read-only catalog, scan, matching and the add-on table; (3) the write path: hardened HTTP, downloads, safe extraction, install/update/uninstall; (4) Undo, modes, favorites import, dependency warnings and orphaned libraries; (5) search, the TTC price table and the dependency tree.
